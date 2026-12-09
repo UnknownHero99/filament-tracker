@@ -16,7 +16,7 @@ class PrinterConfig:
 
 @dataclass
 class Config:
-    spoolman_url: str = "http://spoolman:8000"
+    spoolman_url: str = "http://localhost:7912"
     spoolman_public_url: str | None = None
     dumps_dir: str = "/dumps"
     data_dir: str = "/data"
@@ -44,9 +44,10 @@ def load_config() -> Config:
             )
         )
 
+    spoolman_url = (os.environ.get("SPOOLMAN_URL") or raw.get("spoolman_url") or Config.spoolman_url).rstrip("/")
     return Config(
-        spoolman_url=os.environ.get("SPOOLMAN_URL") or raw.get("spoolman_url") or Config.spoolman_url,
-        spoolman_public_url=raw.get("spoolman_public_url") or os.environ.get("SPOOLMAN_PUBLIC_URL"),
+        spoolman_url=spoolman_url,
+        spoolman_public_url=(raw.get("spoolman_public_url") or os.environ.get("SPOOLMAN_PUBLIC_URL") or spoolman_url).rstrip("/"),
         dumps_dir=os.environ.get("DUMPS_DIR", raw.get("dumps_dir", Config.dumps_dir)),
         data_dir=os.environ.get("DATA_DIR", raw.get("data_dir", Config.data_dir)),
         dist_dir=os.environ.get("DIST_DIR", Config.dist_dir),

@@ -13,11 +13,12 @@ printers:
     serial: 01P00A000000000
     access_code: "12345678"
 
-# Internal URL of Spoolman (inside docker compose this is correct as-is).
-# spoolman_url: http://spoolman:8000
+# Your Spoolman instance (https://github.com/Donkie/Spoolman).
+spoolman_url: https://spoolman.example.com
 
-# URL your browser/phone uses to open Spoolman. Default: same host as this UI, port 7912.
-# spoolman_public_url: http://192.168.1.10:7912
+# Only needed if the tracker reaches Spoolman under a different address than your
+# browser/phone does (e.g. an internal docker hostname). Defaults to spoolman_url.
+# spoolman_public_url: https://spoolman.example.com
 
 # Download the print's .3mf from the printer (FTPS) after each print to get exact
 # per-filament grams. If disabled (or the download fails), usage is estimated from

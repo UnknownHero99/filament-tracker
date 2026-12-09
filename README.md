@@ -2,8 +2,8 @@
 
 Self-hosted filament inventory for Bambu Lab printers with an AMS:
 
-- **[Spoolman](https://github.com/Donkie/Spoolman)** holds the inventory: spools, filaments, vendors,
-  locations, weights.
+- **[Spoolman](https://github.com/Donkie/Spoolman)** (your existing instance) holds the inventory:
+  spools, filaments, vendors, locations, weights.
 - **Tracker service** (`server/`) connects to the printer over LAN MQTT. It knows which spool sits in
   which AMS slot, moves spools between their storage location and the AMS in Spoolman, and books the
   grams of every print onto the right spool.
@@ -11,7 +11,7 @@ Self-hosted filament inventory for Bambu Lab printers with an AMS:
   Android companion app (`android/`), which shows the same web UI plus native NFC.
 
 ```
- phone (Android app = web UI + NFC)  ──►  tracker :7913  ──►  Spoolman :7912
+ phone (Android app = web UI + NFC)  ──►  tracker :7913  ──►  Spoolman (your server)
                                               │
                                               └── MQTT 8883 / FTPS 990 ──► Bambu printer
 ```
@@ -19,18 +19,17 @@ Self-hosted filament inventory for Bambu Lab printers with an AMS:
 ## Setup
 
 ```bash
-cp config.example.yaml config.yaml   # then fill in IP, serial, access code
+cp config.example.yaml config.yaml   # then fill in spoolman_url + printer IP, serial, access code
 docker compose up -d --build
 ```
 
-- Web UI: `http://<server>:7913`
-- Spoolman: `http://<server>:7912`
+The web UI is at `http://<server>:7913`. You need a running Spoolman. If you don't have one yet:
+`docker run -d -p 7912:8000 -v spoolman-data:/home/app/.local/share/spoolman ghcr.io/donkie/spoolman:latest`.
+On first start the tracker adds four custom fields to Spoolman: *Tag UID*, *Tag dump* and
+*Home location* on spools, and *Bambu filament ID* on filaments.
 
 The printer values are on its screen: IP and access code under *Settings → Network*, serial under
 *Settings → Device*. You don't need LAN-only mode.
-
-> If `docker compose` says `denied` when pulling `ghcr.io/donkie/spoolman`, you have stale GitHub
-> registry credentials stored: run `docker logout ghcr.io` and try again.
 
 ### Android app
 
@@ -103,8 +102,7 @@ Without the app you can still download any dump as `.mct` / `.bin` for MIFARE Cl
 
 See [`config.example.yaml`](config.example.yaml). Several printers are supported. Data:
 
-- Spoolman database: Docker volume `filament-tracker_spoolman-data`. Spoolman also makes its own
-  automatic backups there.
+- Inventory: your Spoolman instance
 - Slot assignments and print history: `data/tracker/state.json`
 - Tag dumps: `dumps/`
 

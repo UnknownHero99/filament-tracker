@@ -1,19 +1,7 @@
 services:
-  spoolman:
-    image: ghcr.io/donkie/spoolman:latest
-    restart: unless-stopped
-    ports:
-      - "7912:8000"
-    volumes:
-      - spoolman-data:/home/app/.local/share/spoolman
-    environment:
-      - TZ=${TZ:-Europe/Berlin}
-
   tracker:
     build: ./server
     restart: unless-stopped
-    depends_on:
-      - spoolman
     ports:
       - "7913:8000"
     volumes:
@@ -23,7 +11,3 @@ services:
       - ./dist:/dist:ro
     environment:
       - TZ=${TZ:-Europe/Berlin}
-      - SPOOLMAN_URL=http://spoolman:8000
-
-volumes:
-  spoolman-data:

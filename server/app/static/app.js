@@ -43,6 +43,14 @@ function colorDistance(a, b) {
   return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
 }
 
+function debounce(fn, ms) {
+  let t;
+  return (...args) => {
+    clearTimeout(t);
+    t = setTimeout(() => fn(...args), ms);
+  };
+}
+
 function grams(v) {
   return v == null ? "–" : `${Math.round(v)} g`;
 }
@@ -73,8 +81,8 @@ const state = {
   info: null,
   status: null,
   spools: [],
-  dumps: [],
-  dumpErrors: {},
+  dumpRes: null,
+  dumpLimit: 100,
   material: "",
   tab: "ams",
 };
@@ -359,17 +367,6 @@ async function linkTag(spoolId, body) {
 }
 
 async function chooseDumpForSpool(spool) {
-  await ensureDumps();
-  const mat = (spool.material || "").toUpperCase();
-  const list = state.dumps
-    .filter((d) => d.writable)
-    .sort((a, b) => {
-      const ma = (a.material || "").toUpperCase() === mat ? 0 : 1;
-      const mb = (b.material || "").toUpperCase() === mat ? 0 : 1;
-      const ua = a.used_by.length ? 1 : 0;
-      const ub = b.used_by.length ? 1 : 0;
-      return ma - mb || ua - ub || colorDistance(a.color_hex, spool.color_hex) - colorDistance(b.color_hex, spool.color_hex);
-    });
   openSheet(
     "Pick a dump to write",
     `<p class="muted small" style="margin-top:0">The AMS shows the material/color stored in the dump, so pick one that
@@ -378,13 +375,24 @@ async function chooseDumpForSpool(spool) {
      <input type="search" id="dp-search" placeholder="Search dumps…" style="margin-bottom:12px">
      <div id="dp-list" class="list"></div>`
   );
-  const render = () => {
-    const q = $("#dp-search").value.trim();
+  let seq = 0;
+  const render = async () => {
+    const mine = ++seq;
+    const params = new URLSearchParams({ q: $("#dp-search").value.trim(), writable: "true", limit: "60" });
+    if (spool.material) params.set("prefer_material", spool.material);
+    if (spool.color_hex) params.set("color", spool.color_hex);
+    let res;
+    try {
+      res = await api(`/api/dumps?${params}`);
+    } catch (e) {
+      return toast(e.message, true);
+    }
+    if (mine !== seq || !$("#dp-list")) return;
     $("#dp-list").innerHTML =
-      list.filter((d) => matchDump(d, q)).slice(0, 60).map((d) => dumpRow(d, `data-pick="${esc(d.id)}"`)).join("") ||
-      `<div class="empty-state">No writable dumps. Upload some on the Tags tab.</div>`;
+      res.dumps.map((d) => dumpRow(d, `data-pick="${esc(d.id)}"`)).join("") ||
+      `<div class="empty-state">No writable dumps. Download the library or upload dumps on the Tags tab.</div>`;
   };
-  $("#dp-search").oninput = render;
+  $("#dp-search").oninput = debounce(render, 250);
   $("#dp-list").onclick = (e) => {
     const b = e.target.closest("[data-pick]");
     if (b) openWrite(b.dataset.pick, spool.id);
@@ -395,38 +403,39 @@ async function chooseDumpForSpool(spool) {
 // ---------------------------------------------------------------------------
 // Dumps / tags
 // ---------------------------------------------------------------------------
+let dumpSeq = 0;
 async function loadDumps() {
+  const mine = ++dumpSeq;
+  const params = new URLSearchParams({ q: $("#dump-search").value.trim(), material: state.material, limit: String(state.dumpLimit) });
   try {
-    const res = await api("/api/dumps");
-    state.dumps = res.dumps;
-    state.dumpErrors = res.errors;
+    const res = await api(`/api/dumps?${params}`);
+    if (mine !== dumpSeq) return; // a newer search is on its way
+    state.dumpRes = res;
     renderDumps();
   } catch (e) {
     $("#dump-list").innerHTML = `<div class="notice danger">${esc(e.message)}</div>`;
   }
+  loadLibrary();
 }
 
-async function ensureDumps() {
-  if (!state.dumps.length) await loadDumps();
-}
-
-function matchDump(d, q) {
-  if (!q) return true;
-  const hay = [d.name, d.material, d.material_id, d.uid, d.color_hex, d.path].join(" ").toLowerCase();
-  return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
+function dumpSource(d) {
+  if (d.path.startsWith("bambu-library/")) return "Bambu library";
+  if (d.path.startsWith("uploads/")) return "uploaded";
+  return d.path;
 }
 
 function dumpRow(d, attrs = "") {
   const badges = [];
   if (!d.writable) badges.push(`<span class="pill danger">can't write</span>`);
-  else if (d.used_by.length) badges.push(`<span class="pill" title="Spools: ${d.used_by.join(", ")}">used ×${d.used_by.length}</span>`);
+  else if (d.used_by.length) badges.push(`<span class="pill warn" title="Spools: ${d.used_by.join(", ")}">used ×${d.used_by.length}</span>`);
+  const title = d.color_name ? `${d.name} · ${d.color_name}` : d.name;
   return `<button class="item" ${attrs}>${swatch(d.color_hex)}
-    <div class="grow"><div class="title">${esc(d.name)}</div>
-    <div class="sub">${esc([d.material_id, d.weight_g ? d.weight_g + " g" : "", d.path].filter(Boolean).join(" · "))}</div></div>
+    <div class="grow"><div class="title">${esc(title)}</div>
+    <div class="sub">${esc([d.material_id, d.weight_g ? d.weight_g + " g" : "", dumpSource(d)].filter(Boolean).join(" · "))}</div></div>
     <div class="side"><span class="mono small">${esc(d.uid)}</span>${badges.join("")}</div></button>`;
 }
 
-function renderDumps() {
+function renderBanner() {
   const banner = $("#app-banner");
   if (!nfc) {
     banner.innerHTML = `<div class="notice info" style="margin-bottom:12px">Writing tags needs the Android app
@@ -438,30 +447,95 @@ function renderDumps() {
   } else if (!nfcInfo.enabled) {
     banner.innerHTML = `<div class="notice warn" style="margin-bottom:12px">NFC is turned off in Android settings.</div>`;
   } else banner.innerHTML = "";
+}
 
-  const mats = [...new Set(state.dumps.map((d) => d.material).filter(Boolean))].sort();
-  $("#material-chips").innerHTML = ["", ...mats]
-    .map((m) => `<button class="chip" data-mat="${esc(m)}" aria-pressed="${state.material === m}">${esc(m || "All")}</button>`)
-    .join("");
+function renderDumps() {
+  renderBanner();
+  const res = state.dumpRes;
+  if (!res) return;
+  $("#material-chips").innerHTML = `<select id="material-select" aria-label="Material">${["", ...res.materials]
+    .map((m) => `<option value="${esc(m)}"${state.material === m ? " selected" : ""}>${esc(m || "All materials")}</option>`)
+    .join("")}</select>`;
 
-  const q = $("#dump-search").value.trim();
-  const list = state.dumps.filter((d) => (!state.material || d.material === state.material) && matchDump(d, q));
-  $("#dump-list").innerHTML = list.length
-    ? list.map((d) => dumpRow(d, `data-act="dump" data-id="${esc(d.id)}"`)).join("")
-    : `<div class="card empty-state"><h3>${state.dumps.length ? "No match" : "No dumps yet"}</h3>
-       ${state.dumps.length ? "" : `Upload .bin / .json / .nfc dumps above, or copy them into the <span class="mono">dumps/</span> folder on the server.`}</div>`;
+  const filtered = $("#dump-search").value.trim() || state.material;
+  $("#dump-count").textContent = res.count
+    ? filtered ? `${res.total.toLocaleString()} of ${res.count.toLocaleString()} dumps` : `${res.count.toLocaleString()} dumps`
+    : "";
+  $("#dump-list").innerHTML = res.dumps.length
+    ? res.dumps.map((d) => dumpRow(d, `data-act="dump" data-id="${esc(d.id)}"`)).join("")
+    : res.scanning && !res.count
+      ? `<div class="card empty-state"><h3>Indexing dumps…</h3>This takes a few seconds the first time.</div>`
+      : `<div class="card empty-state"><h3>${res.count ? "No match" : "No dumps yet"}</h3>
+       ${res.count ? "" : `Download the Bambu library above, upload .bin / .json / .nfc dumps, or copy them into the <span class="mono">dumps/</span> folder on the server.`}</div>`;
+  const more = $("#dump-more");
+  more.hidden = res.dumps.length >= res.total;
+  more.textContent = `Show more (${(res.total - res.dumps.length).toLocaleString()} left)`;
 
-  const errs = Object.entries(state.dumpErrors || {});
+  const errs = Object.entries(res.errors || {});
   const det = $("#dump-errors");
-  det.hidden = !errs.length;
-  det.querySelector("summary").textContent = `${errs.length} file(s) could not be read`;
+  det.hidden = !res.error_count;
+  det.querySelector("summary").textContent = `${res.error_count} file(s) could not be read`;
   det.querySelector("ul").innerHTML = errs.map(([f, e]) => `<li><span class="mono">${esc(f)}</span>: ${esc(e)}</li>`).join("");
+}
+
+// Community dump library ---------------------------------------------------
+let libraryPoll = null;
+async function loadLibrary() {
+  let lib;
+  try {
+    lib = await api("/api/library");
+  } catch (e) {
+    return;
+  }
+  const el = $("#library-card");
+  if (!lib.enabled) {
+    el.innerHTML = "";
+    return;
+  }
+  let text, btn;
+  if (lib.updating) {
+    text = lib.present ? "Checking for new dumps…" : "Downloading the library (about 35 MB)…";
+    btn = `<button class="btn secondary small" disabled>Working…</button>`;
+  } else if (lib.present) {
+    const when = lib.commit ? new Date(lib.commit.date).toLocaleDateString(undefined, { dateStyle: "medium" }) : "";
+    text = `Bambu RFID Library${when ? ` · last change ${when}` : ""}${lib.scanning ? " · indexing…" : ""}`;
+    btn = `<button class="btn secondary small" id="lib-update">Update</button>`;
+  } else {
+    text = "Bambu RFID Library: thousands of real tag dumps from the community.";
+    btn = `<button class="btn small" id="lib-update">Download</button>`;
+  }
+  el.innerHTML = `<div class="card row" style="margin-bottom:12px;padding:10px 12px">
+    <div class="grow small"><a href="${esc(lib.url.replace(/\.git$/, ""))}" target="_blank" rel="noopener">${esc(text)}</a>
+    ${lib.error ? `<div class="notice danger" style="margin-top:6px">${esc(lib.error)}</div>` : ""}</div>${btn}</div>`;
+  const b = $("#lib-update");
+  if (b)
+    b.onclick = async () => {
+      try {
+        await api("/api/library/update", { method: "POST" });
+      } catch (e) {
+        toast(e.message, true);
+      }
+      loadLibrary();
+    };
+  // While a download or the indexing runs, poll and refresh the list when it's done.
+  const busy = lib.updating || lib.scanning;
+  if (busy && !libraryPoll) {
+    libraryPoll = setInterval(async () => {
+      const s = await api("/api/library").catch(() => null);
+      if (s && !s.updating && !s.scanning) {
+        clearInterval(libraryPoll);
+        libraryPoll = null;
+        if (state.tab === "tags") loadDumps();
+        else loadLibrary();
+      }
+    }, 3000);
+  }
 }
 
 async function openDump(id) {
   const d = await api(`/api/dumps/${encodeURIComponent(id)}`);
   const i = d.info;
-  const used = state.dumps.find((x) => x.id === id)?.used_by || [];
+  const used = d.used_by || [];
   const problems = d.problems.length
     ? `<div class="notice danger">${d.problems.map(esc).join("<br>")}</div>`
     : "";
@@ -494,8 +568,7 @@ async function openDump(id) {
 async function openWrite(dumpId, spoolId) {
   await ensureSpools();
   const d = await api(`/api/dumps/${encodeURIComponent(dumpId)}`);
-  const summary = state.dumps.find((x) => x.id === dumpId);
-  const usedBy = (summary?.used_by || []).filter((u) => u !== spoolId);
+  const usedBy = (d.used_by || []).filter((u) => u !== spoolId);
   let chosen = spoolId;
 
   const render = () => {
@@ -689,12 +762,19 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSheet();
 });
 $("#spool-search").oninput = renderSpools;
-$("#dump-search").oninput = renderDumps;
-$("#material-chips").onclick = (e) => {
-  const c = e.target.closest("[data-mat]");
-  if (!c) return;
-  state.material = c.dataset.mat;
-  renderDumps();
+$("#dump-search").oninput = debounce(() => {
+  state.dumpLimit = 100;
+  loadDumps();
+}, 250);
+$("#dump-more").onclick = () => {
+  state.dumpLimit += 100;
+  loadDumps();
+};
+$("#material-chips").onchange = (e) => {
+  if (e.target.id !== "material-select") return;
+  state.material = e.target.value;
+  state.dumpLimit = 100;
+  loadDumps();
 };
 $("#upload").onchange = async (e) => {
   const files = [...e.target.files];

@@ -75,9 +75,13 @@ scaled by their progress %. If the download fails, it falls back to the AMS *rem
 only). Every print appears on the **History** tab.
 
 ### Tags tab: writing magic tags
-1. Put dumps into `dumps/` (any folder layout, which is handy for a clone of the
-   [Bambu-Research-Group RFID library](https://github.com/Bambu-Research-Group/RFID-Tag-Guide)),
-   or upload them in the UI. Formats: Proxmark3 `.bin` / `.json` / `.eml`, MCT `.mct`, Flipper `.nfc`.
+1. On first start the tracker downloads the community
+   [Bambu-Lab-RFID-Library](https://github.com/queengooborg/Bambu-Lab-RFID-Library) (about 9,600 real
+   tag dumps, 160 MB on disk) into `dumps/bambu-library/`. **Update** on the Tags tab pulls new dumps.
+   Dumps are listed by type and color name (e.g. "PLA Matte · Ivory White") and can be searched or
+   filtered by material. You can also add your own: upload them in the UI or copy them into `dumps/`
+   (Proxmark3 `.bin` / `.json` / `.eml`, MCT `.mct`, Flipper `.nfc`). Set `dump_library_url: ""` in
+   `config.yaml` to turn the library off.
 2. Open a spool, tap **Write a tag for this spool**, and pick a dump. Dumps with the matching material
    that aren't used yet are listed first. You can also start from a dump on the Tags tab.
 3. Hold a blank **Gen2 / CUID** tag to the phone, then tap it again to verify. The spool gets the

@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from .config import load_config
 from .dumps import DumpError, DumpLibrary, to_bin, to_mct
+from .library import LibrarySync
 from .spoolman import Spoolman, spool_summary
 from .state import StateStore
 from .tracker import Tracker
@@ -31,6 +32,7 @@ spoolman = Spoolman(cfg.spoolman_url)
 store = StateStore(cfg.data_dir)
 dumps = DumpLibrary(cfg.dumps_dir)
 tracker = Tracker(cfg, spoolman, store, dumps)
+library = LibrarySync(cfg.dump_library_url, cfg.dumps_dir, on_change=lambda: dumps.scan(force=True, wait=True))
 
 
 def _connect_spoolman() -> None:
@@ -55,6 +57,10 @@ async def lifespan(app: FastAPI):
         log.warning("No printers configured - add them to config.yaml")
     tracker.start()
     threading.Thread(target=_connect_spoolman, daemon=True).start()
+    # Index the dumps folder in the background (thousands of files with the library).
+    threading.Thread(target=lambda: dumps.scan(force=True, wait=True), daemon=True).start()
+    if library.enabled and cfg.dump_library_auto_download and not library.present:
+        library.update()
     yield
 
 
@@ -146,18 +152,40 @@ def link_tag(spool_id: int, body: TagLinkBody):
 
 
 # Tags & dumps ------------------------------------------------------------------
-@app.get("/api/dumps")
-def list_dumps():
+def _used_index() -> dict[str, list[int]]:
+    """Tag UID -> ids of spools carrying it."""
     used: dict[str, list[int]] = {}
     for s in spoolman.spools() if spoolman.ready else []:
         for v in uid_variants(spool_summary(s)["tag_uid"]):
             used.setdefault(v, []).append(s["id"])
-    out = []
-    for d in dumps.list():
-        item = d.summary()
-        item["used_by"] = used.get(d.uid, [])
-        out.append(item)
-    return {"dumps": out, "errors": dumps.errors}
+    return used
+
+
+@app.get("/api/dumps")
+def list_dumps(
+    q: str = "",
+    material: str = "",
+    color: str | None = None,
+    prefer_material: str | None = None,
+    writable: bool = False,
+    offset: int = 0,
+    limit: int = 100,
+):
+    used = _used_index()
+    total, page = dumps.query(
+        q=q, material=material, color=color, prefer_material=prefer_material, used=used,
+        writable_only=writable, offset=max(0, offset), limit=max(1, min(limit, 500)),
+    )
+    errors = dumps.errors
+    return {
+        "total": total,
+        "count": len(dumps.list()),
+        "dumps": [{**d.summary(), "used_by": used.get(d.uid, [])} for d in page],
+        "materials": dumps.materials(),
+        "scanning": dumps.scanning,
+        "error_count": len(errors),
+        "errors": dict(list(errors.items())[:50]),
+    }
 
 
 def _dump_or_404(dump_id: str):
@@ -169,7 +197,21 @@ def _dump_or_404(dump_id: str):
 
 @app.get("/api/dumps/{dump_id}")
 def get_dump(dump_id: str):
-    return _dump_or_404(dump_id).detail()
+    d = _dump_or_404(dump_id)
+    return {**d.detail(), "used_by": _used_index().get(d.uid, [])}
+
+
+@app.get("/api/library")
+def library_status():
+    return {**library.status(), "scanning": dumps.scanning}
+
+
+@app.post("/api/library/update")
+def library_update():
+    if not library.enabled:
+        raise HTTPException(400, "dump_library_url is not set in config.yaml")
+    started = library.update()
+    return {"started": started, **library.status()}
 
 
 @app.get("/api/dumps/{dump_id}/download.{fmt}")

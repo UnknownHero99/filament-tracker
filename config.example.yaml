@@ -28,3 +28,9 @@ fetch_3mf: true
 # When a tag that is NOT in your dump library shows up in the AMS (= a genuine Bambu
 # spool you haven't registered yet), create the spool in Spoolman automatically.
 auto_create_bambu_spools: true
+
+# Community library of real Bambu tag dumps, downloaded into dumps/bambu-library
+# (git clone, ~35 MB) on first start; "Update" on the Tags tab pulls new dumps.
+# Set to "" to disable.
+# dump_library_url: https://github.com/queengooborg/Bambu-Lab-RFID-Library.git
+# dump_library_auto_download: true

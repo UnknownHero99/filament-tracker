@@ -4,6 +4,7 @@ import pytest
 
 from app.dumps import (
     DumpError,
+    path_meta,
     DumpLibrary,
     access_bits_valid,
     apply_key_file,
@@ -95,7 +96,7 @@ def test_library_scan_dedupes_and_uploads(tmp_path):
     lib = DumpLibrary(str(tmp_path))
     entries = lib.list()
     assert len(entries) == 1
-    assert entries[0].path.endswith(".bin") and len(entries[0].files) == 2
+    assert entries[0].path.endswith(".bin") and entries[0].files == [entries[0].path]  # .json twin skipped
     assert "broken.json" in lib.errors
     assert lib.by_uid("4D3C2B1A")[0].id == entries[0].id  # byte-reversed lookup
 
@@ -104,3 +105,36 @@ def test_library_scan_dedupes_and_uploads(tmp_path):
     assert len(lib.list()) == 2
     with pytest.raises(DumpError):
         lib.save_upload("x.bin", b"garbage")
+
+
+def test_library_layout_color_names_and_query(tmp_path):
+    root = tmp_path / "bambu-library"
+    tags = [("PLA", "PLA Basic", "Black", "11111111", "000000FF"), ("PLA", "PLA Basic", "Orange", "22222222", "FF6A13FF"),
+            ("PLA", "PLA Matte", "Ivory White", "33333333", "FFFFF0FF"), ("PETG", "PETG HF", "Blue", "44444444", "2850E0FF")]
+    for mat, typ, color, uid, rgba in tags:
+        d = root / mat / typ / color / uid
+        d.mkdir(parents=True)
+        b = make_bin(uid=bytes.fromhex(uid), material=mat, detailed=typ, rgba=rgba)
+        (d / f"hf-mf-{uid}-dump.bin").write_bytes(b)
+        (d / f"hf-mf-{uid}.nfc").write_text("garbage that must not even be parsed")
+        (d / f"hf-mf-{uid}-key.bin").write_bytes(b"\0" * 192)
+    lib = DumpLibrary(str(tmp_path))
+    entries = lib.list()
+    assert len(entries) == 4 and not lib.errors
+    assert {e.color_name for e in entries} == {"Black", "Orange", "Ivory White", "Blue"}
+    assert path_meta("PLA/PLA Basic/Black/11111111/x.bin", "11111111") == ("PLA Basic", "Black")
+    assert path_meta("uploads/x.bin", "11111111") == (None, None)
+
+    assert lib.query(q="ivory")[0] == 1
+    assert lib.query(q="pla black")[1][0].uid == "11111111"
+    assert lib.query(material="PETG")[0] == 1
+    total, page = lib.query(limit=2)
+    assert total == 4 and len(page) == 2
+    # Best match for an orange PLA spool: orange first; a dump already on a spool drops back.
+    _, page = lib.query(prefer_material="PLA", color="FF7010")
+    assert page[0].uid == "22222222"
+    assert page[-1].info["filament_type"] == "PETG"
+    _, page = lib.query(prefer_material="PLA", color="FF7010", used={"22222222": [5]})
+    assert page[0].uid != "22222222"
+    assert lib.by_uid("11111111")[0].color_name == "Black"
+    assert lib.materials() == ["PETG", "PLA"]

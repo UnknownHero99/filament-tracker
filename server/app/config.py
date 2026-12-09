@@ -23,6 +23,8 @@ class Config:
     dist_dir: str = "/dist"
     fetch_3mf: bool = True
     auto_create_bambu_spools: bool = True
+    dump_library_url: str = "https://github.com/queengooborg/Bambu-Lab-RFID-Library.git"
+    dump_library_auto_download: bool = True
     printers: list[PrinterConfig] = field(default_factory=list)
 
 
@@ -53,5 +55,7 @@ def load_config() -> Config:
         dist_dir=os.environ.get("DIST_DIR", Config.dist_dir),
         fetch_3mf=bool(raw.get("fetch_3mf", True)),
         auto_create_bambu_spools=bool(raw.get("auto_create_bambu_spools", True)),
+        dump_library_url=str(raw.get("dump_library_url", Config.dump_library_url) or ""),
+        dump_library_auto_download=bool(raw.get("dump_library_auto_download", True)),
         printers=printers,
     )

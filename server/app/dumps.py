@@ -12,9 +12,10 @@ import os
 import re
 import struct
 import threading
+import time
 from dataclasses import dataclass, field
 
-from .util import norm_hex_color
+from .util import color_distance, norm_hex_color, uid_variants
 
 log = logging.getLogger(__name__)
 
@@ -196,6 +197,18 @@ def to_bin(blocks: list[bytes | None]) -> bytes:
 
 
 # Library ---------------------------------------------------------------------
+SCAN_INTERVAL = 120  # seconds between automatic rescans of the dumps folder
+_PM3_NAME = re.compile(r"^hf-mf-([0-9A-Fa-f]{8,14})")
+
+
+def path_meta(rel: str, uid: str) -> tuple[str | None, str | None]:
+    """(type, color name) from library-style paths: <Material>/<Type>/<Color>/<UID>/<file>."""
+    parts = rel.replace("\\", "/").split("/")[:-1]
+    if len(parts) >= 3 and uid and parts[-1].upper() == uid.upper():
+        return parts[-3], parts[-2]
+    return None, None
+
+
 @dataclass
 class DumpEntry:
     id: str
@@ -205,11 +218,14 @@ class DumpEntry:
     info: dict
     problems: list[str]
     files: list[str] = field(default_factory=list)
+    type_name: str | None = None
+    color_name: str | None = None
+    search: str = ""
 
     @property
     def name(self) -> str:
         i = self.info
-        return i["detailed_type"] or i["filament_type"] or os.path.basename(self.path)
+        return i["detailed_type"] or self.type_name or i["filament_type"] or os.path.basename(self.path)
 
     def summary(self) -> dict:
         i = self.info
@@ -219,6 +235,7 @@ class DumpEntry:
             "files": self.files,
             "uid": self.uid,
             "name": self.name,
+            "color_name": self.color_name,
             "material": i["filament_type"],
             "material_id": i["material_id"],
             "color_hex": i["color_hex"],
@@ -243,12 +260,21 @@ def _dump_id(blocks: list[bytes | None]) -> str:
 
 
 class DumpLibrary:
+    """Index of all dumps below `root`. Rescans at most every SCAN_INTERVAL seconds;
+    unchanged files are not parsed again."""
+
     def __init__(self, root: str):
         self.root = root
         os.makedirs(root, exist_ok=True)
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()  # guards the published index
+        self._scan_lock = threading.Lock()  # one scan at a time
         self._parsed: dict[str, tuple[tuple, DumpEntry | None, str | None]] = {}  # path -> (sig, entry, error)
         self._entries: dict[str, DumpEntry] = {}
+        self._sorted: list[DumpEntry] = []
+        self._by_uid: dict[str, list[DumpEntry]] = {}
+        self._materials: list[str] = []
+        self._last_scan = 0.0
+        self.scanning = False
         self.errors: dict[str, str] = {}
 
     def _load_file(self, full: str, rel: str) -> DumpEntry:
@@ -266,32 +292,46 @@ class DumpLibrary:
             id=_dump_id(blocks), path=rel, blocks=blocks, uid=uid, info=decode_bambu(blocks), problems=validate(blocks)
         )
 
-    def scan(self) -> None:
-        with self._lock:
-            seen = set()
-            for dirpath, dirnames, filenames in os.walk(self.root):
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-                for fn in filenames:
-                    low = fn.lower()
-                    if not low.endswith(DUMP_EXTS) or low.endswith("-key.bin") or fn.startswith("."):
-                        continue
-                    full = os.path.join(dirpath, fn)
-                    try:
-                        st = os.stat(full)
-                    except OSError:
-                        continue
-                    if low.endswith((".bin", ".mfd", ".dump")) and st.st_size != 1024:
-                        continue  # key files, other card types
-                    rel = os.path.relpath(full, self.root)
-                    seen.add(rel)
-                    sig = (st.st_mtime, st.st_size)
-                    cached = self._parsed.get(rel)
-                    if cached and cached[0] == sig:
-                        continue
-                    try:
-                        self._parsed[rel] = (sig, self._load_file(full, rel), None)
-                    except (DumpError, OSError, UnicodeError) as e:
-                        self._parsed[rel] = (sig, None, str(e))
+    def _walk(self) -> set[str]:
+        seen = set()
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            # Proxmark folders hold the same tag as -dump.bin, -dump.json and .nfc: read the .bin only.
+            with_bin = {m.group(1).upper() for fn in filenames
+                        if fn.lower().endswith("-dump.bin") and (m := _PM3_NAME.match(fn))}
+            for fn in filenames:
+                low = fn.lower()
+                if not low.endswith(DUMP_EXTS) or low.endswith("-key.bin") or fn.startswith("."):
+                    continue
+                if not low.endswith(".bin") and (m := _PM3_NAME.match(fn)) and m.group(1).upper() in with_bin:
+                    continue
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if low.endswith((".bin", ".mfd", ".dump")) and st.st_size != 1024:
+                    continue  # key files, other card types
+                rel = os.path.relpath(full, self.root)
+                seen.add(rel)
+                sig = (st.st_mtime, st.st_size)
+                cached = self._parsed.get(rel)
+                if cached and cached[0] == sig:
+                    continue
+                try:
+                    self._parsed[rel] = (sig, self._load_file(full, rel), None)
+                except (DumpError, OSError, UnicodeError, ValueError) as e:
+                    self._parsed[rel] = (sig, None, str(e))
+        return seen
+
+    def scan(self, force: bool = False, wait: bool = False) -> None:
+        if not force and self._last_scan and time.time() - self._last_scan < SCAN_INTERVAL:
+            return
+        if not self._scan_lock.acquire(blocking=wait):
+            return  # another thread is scanning; keep serving the current index
+        try:
+            self.scanning = True
+            seen = self._walk()
             for rel in list(self._parsed):
                 if rel not in seen:
                     del self._parsed[rel]
@@ -307,16 +347,40 @@ class DumpLibrary:
                 assert entry is not None
                 if entry.id in entries:
                     entries[entry.id].files.append(rel)
-                else:
-                    entry.files = [rel]
-                    entries[entry.id] = entry
-            self._entries = entries
-            self.errors = errors
+                    continue
+                entry.files = [rel]
+                entry.type_name, entry.color_name = path_meta(rel, entry.uid)
+                i = entry.info
+                entry.search = " ".join(
+                    str(x) for x in (entry.name, entry.type_name, entry.color_name, i["filament_type"], i["material_id"],
+                                     entry.uid, i["color_hex"], rel) if x
+                ).lower()
+                entries[entry.id] = entry
+
+            ordered = sorted(entries.values(), key=lambda e: (e.info["filament_type"], e.name, e.color_name or "", e.info["color_hex"] or ""))
+            by_uid: dict[str, list[DumpEntry]] = {}
+            for e in ordered:
+                by_uid.setdefault(e.uid, []).append(e)
+            with self._lock:
+                self._entries = entries
+                self._sorted = ordered
+                self._by_uid = by_uid
+                self._materials = sorted({e.info["filament_type"] for e in ordered if e.info["filament_type"]})
+                self.errors = errors
+            self._last_scan = time.time()
+        finally:
+            self.scanning = False
+            self._scan_lock.release()
 
     def list(self) -> list[DumpEntry]:
         self.scan()
         with self._lock:
-            return sorted(self._entries.values(), key=lambda e: (e.info["filament_type"], e.name, e.info["color_hex"] or ""))
+            return list(self._sorted)
+
+    def materials(self) -> list[str]:
+        self.scan()
+        with self._lock:
+            return list(self._materials)
 
     def get(self, dump_id: str) -> DumpEntry | None:
         self.scan()
@@ -324,12 +388,39 @@ class DumpLibrary:
             return self._entries.get(dump_id)
 
     def by_uid(self, uid: str | None) -> list[DumpEntry]:
-        from .util import uid_variants
+        self.scan()
+        with self._lock:
+            return [e for v in uid_variants(uid) for e in self._by_uid.get(v, [])]
 
-        variants = uid_variants(uid)
-        if not variants:
-            return []
-        return [e for e in self.list() if e.uid in variants]
+    def query(
+        self,
+        q: str = "",
+        material: str = "",
+        color: str | None = None,
+        prefer_material: str | None = None,
+        used: dict[str, list[int]] | None = None,
+        writable_only: bool = False,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> tuple[int, list[DumpEntry]]:
+        """Filter + page the index. With `color`/`prefer_material` the best matches for a spool come
+        first: same material, not yet used on another spool, closest color."""
+        tokens = q.lower().split()
+        res = [
+            e for e in self.list()
+            if (not material or e.info["filament_type"] == material)
+            and (not writable_only or not e.problems)
+            and all(t in e.search for t in tokens)
+        ]
+        if color or prefer_material:
+            pm = (prefer_material or "").upper()
+            used = used or {}
+            res.sort(key=lambda e: (
+                bool(pm) and (e.info["filament_type"] or "").upper() != pm,
+                bool(used.get(e.uid)),
+                color_distance(e.info["color_hex"], color) if color else 0,
+            ))
+        return len(res), res[offset : offset + limit]
 
     def save_upload(self, filename: str, content: bytes) -> DumpEntry:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(filename)).strip("._") or "dump.bin"
@@ -344,7 +435,7 @@ class DumpLibrary:
             n += 1
         with open(target, "wb") as f:
             f.write(content)
-        self.scan()
+        self.scan(force=True, wait=True)
         entry = self.get(_dump_id(blocks))
         if entry is None:  # key file merge changed the id; fall back to path lookup
             rel = os.path.relpath(target, self.root)

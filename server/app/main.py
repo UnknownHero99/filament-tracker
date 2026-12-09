@@ -19,7 +19,7 @@ from .library import LibrarySync
 from .spoolman import Spoolman, empty_spool_weight, extra_value, filament_summary, spool_summary
 from .state import StateStore
 from .tracker import Tracker
-from .util import norm_uid, uid_variants
+from .util import FuzzyQuery, norm_hex_color, norm_uid, uid_variants
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -217,6 +217,65 @@ def filaments():
     return [filament_summary(f) for f in spoolman.filaments()]
 
 
+def _catalog_items() -> list[dict]:
+    """Your Spoolman filaments, then SpoolmanDB ones (1.75 mm) that aren't in Spoolman yet."""
+    own = [filament_summary(f) for f in spoolman.filaments()]
+    items = [{**f, "key": f"f:{f['id']}", "source": "spoolman", "filament_id": f["id"]} for f in own]
+    have = {f["external_id"] for f in own if f.get("external_id")}
+    try:
+        external = spoolman.external_filaments()
+    except httpx.HTTPError as e:
+        log.warning("SpoolmanDB not available: %s", e)
+        external = []
+    for x in external:
+        if x["id"] in have or abs((x.get("diameter") or 1.75) - 1.75) > 0.1:
+            continue
+        color = x.get("color_hex") or ((x.get("color_hexes") or [None])[0])
+        items.append({
+            "key": f"x:{x['id']}", "source": "db", "external_id": x["id"], "vendor": x["manufacturer"],
+            "name": x["name"], "material": x["material"], "finish": x.get("finish"),
+            "color_hex": norm_hex_color(color), "weight": x.get("weight"), "spool_weight": x.get("spool_weight"),
+        })
+    return items
+
+
+@app.get("/api/catalog")
+def catalog(q: str = "", vendor: str = "", limit: int = 150):
+    """Search filaments to make a spool from: yours first, then SpoolmanDB."""
+    items = _catalog_items()
+    vendors: dict[str, dict] = {}
+    for it in items:
+        name = it["vendor"] or "No vendor"
+        v = vendors.setdefault(name.lower(), {"name": name, "own": 0, "db": 0})
+        v["own" if it["source"] == "spoolman" else "db"] += 1
+    fq = FuzzyQuery(q)
+    vl = vendor.lower()
+    scored = []
+    for it in items:
+        if vl and (it["vendor"] or "No vendor").lower() != vl:
+            continue
+        score = fq.score(" ".join(str(it.get(k) or "") for k in ("vendor", "name", "material", "finish"))) if fq else 0
+        if score is not None:
+            scored.append((score, it))
+    # Best matches first (typos rank below exact words), then your own filaments before SpoolmanDB.
+    scored.sort(key=lambda x: (-x[0], x[1]["source"] != "spoolman", (x[1]["vendor"] or "").lower(),
+                               (x[1]["name"] or "").lower(), x[1].get("weight") or 0))
+    res = [it for _, it in scored]
+    return {
+        "total": len(res),
+        "items": res[: max(0, min(limit, 500))],
+        "vendors": sorted(vendors.values(), key=lambda v: v["name"].lower()),
+    }
+
+
+@app.get("/api/tag-suggestions")
+def tag_suggestions(material: str = "", name: str = "", color: str | None = None, limit: int = 4):
+    """Bambu tag variants that best match a filament described by material, name and color."""
+    used, written = _used_index(), _written_index()
+    groups = dumps.suggest_groups(material, name, color, used, written, max(1, min(limit, 20)))
+    return {"groups": [g.summary(used, written) for g in groups]}
+
+
 @app.get("/api/filaments/{filament_id}/tags")
 def suggest_tags(filament_id: int, limit: int = 5):
     """Bambu tag variants that best match a Spoolman filament (for writing its tags)."""
@@ -229,6 +288,7 @@ def suggest_tags(filament_id: int, limit: int = 5):
 class NewSpoolBody(BaseModel):
     group_id: str | None = None  # tag library variant the tags will be written from (optional)
     filament_id: int | None = None  # existing Spoolman filament; default: the Bambu filament of the variant
+    external_id: str | None = None  # or a SpoolmanDB filament, added to Spoolman first
     initial_weight: float | None = None  # filament on a full spool (g)
     percent: float | None = None  # how full it is now; default 100
     remaining_weight: float | None = None  # or grams left
@@ -239,6 +299,11 @@ class NewSpoolBody(BaseModel):
 @app.post("/api/spools/new")
 def new_spool(body: NewSpoolBody):
     """Adds a spool to Spoolman (a Spoolman filament and/or a tag-library variant); the UI then writes its tags."""
+    if body.external_id and not body.filament_id:
+        try:
+            body.filament_id = spoolman.import_external(body.external_id)
+        except KeyError:
+            raise HTTPException(404, "Filament not found in SpoolmanDB")
     if not body.group_id and not body.filament_id:
         raise HTTPException(400, "Pick a filament or a tag")
     g = _group_or_404(body.group_id) if body.group_id else None

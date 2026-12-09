@@ -80,7 +80,10 @@ only). Every print appears on the **History** tab.
 
 ### Adding spools
 **Spools → + New spool**:
-1. Pick the filament from Spoolman. You can filter by vendor (the choice is remembered) and search.
+1. Pick the filament: one already in your Spoolman, or any 1.75 mm filament from SpoolmanDB (the community
+   database Spoolman ships with, ~8,000 filaments). A SpoolmanDB filament and its maker are only added to your
+   Spoolman when you create the spool. You can filter by vendor (the choice is remembered) and search. Search
+   tolerates typos and accents: "anycubik mate blak" finds ANYCUBIC Matte Black, "trcek" finds Trček.
 2. The app suggests the closest Bambu tag variant to write. It matches by material, by finish words in the
    name (matte, silk, wood, CF, high speed…) and by colour, using both the colour words in the name and the hex.
    Take the suggestion, search all tags with **Other tag…**, or pick **No tag**.

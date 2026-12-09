@@ -265,3 +265,24 @@ def test_suggest_tags_for_other_brand_filament(tmp_path):
     assert best("PLA+WOOD", "Classic Birch", "918669") == "PLA Wood · Classic Birch"
     # Materials the library lacks fall back to the closest one.
     assert best("PCTG", "PCTG Blue", "1F4E9A") == "PETG HF · Blue"
+
+
+def test_fuzzy_search():
+    from app.util import FuzzyQuery
+
+    assert FuzzyQuery("mate blak").score("ANYCUBIC Matte Black PLA") is not None
+    assert FuzzyQuery("trcek silk").score("Plastika Trček PLA Silk Copper") is not None
+    assert FuzzyQuery("pla+").score("eSun Bone White PLA+") is not None
+    assert FuzzyQuery("petg").score("PLA Matte Black") is None
+    # Exact words rank above typos.
+    q = FuzzyQuery("black")
+    assert q.score("Matte Black") > FuzzyQuery("blakc").score("Matte Black")
+
+
+def test_fuzzy_group_search(tmp_path):
+    lib = _library(tmp_path, [
+        ("PLA", "PLA Matte", "Charcoal", "10000003", "000000FF"),
+        ("PETG", "PETG HF", "Green", "10000007", "00AE42FF"),
+    ])
+    assert [g.label for g in lib.query_groups(q="charcol")[1]] == ["PLA Matte · Charcoal"]
+    assert [g.label for g in lib.query_groups(q="petg gren")[1]] == ["PETG HF · Green"]

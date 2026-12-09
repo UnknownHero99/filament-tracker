@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from functools import cached_property
 
-from .util import color_distance, norm_hex_color, norm_uid, uid_variants
+from .util import FuzzyQuery, color_distance, norm_hex_color, norm_uid, uid_variants
 
 log = logging.getLogger(__name__)
 
@@ -718,19 +718,34 @@ class DumpLibrary:
         spool come first: same material, still has unused dumps, closest color."""
         self.scan()
         used, written = used or {}, written or {}
-        tokens = q.lower().split()
+        fq = FuzzyQuery(q)
         with self._lock:
             groups = list(self._group_list)
-        res = [g for g in groups if (not material or g.material == material) and g.matches(tokens)]
+        scores: dict[str, float] = {}
+        res = []
+        for g in groups:
+            if material and g.material != material:
+                continue
+            if fq:
+                sc = fq.score(g.search + " " + " ".join(d.uid for d in g.dumps[:50]))
+                if sc is None:
+                    continue
+                scores[g.id] = sc
+            res.append(g)
+        # Best text match first (typos rank below exact words), then the preference order.
+        text_rank = (lambda g: -scores[g.id]) if fq else (lambda g: 0)
         if prefer_name:  # rank like suggest_groups (material, finish, color words)
-            res.sort(key=lambda g: suggestion_cost(g, prefer_material, prefer_name, color, used, written))
+            res.sort(key=lambda g: (text_rank(g), suggestion_cost(g, prefer_material, prefer_name, color, used, written)))
         elif color or prefer_material:
             pm = (prefer_material or "").upper()
             res.sort(key=lambda g: (
+                text_rank(g),
                 bool(pm) and g.material.upper() != pm,
                 g.counts(used, written)["unused"] == 0,
                 color_distance(g.color_hex, color) if color else 0,
             ))
+        elif fq:
+            res.sort(key=text_rank)
         return len(res), res[offset : offset + limit]
 
     def suggest_groups(

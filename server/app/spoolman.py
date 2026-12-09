@@ -42,6 +42,8 @@ class Spoolman:
         self._cache_at = 0.0
         self._lock = threading.RLock()
         self.ready = False
+        self._ext: list[dict] | None = None
+        self._ext_at = 0.0
 
     # Low level --------------------------------------------------------------
     def _req(self, method: str, path: str, **kw) -> Any:
@@ -154,6 +156,52 @@ class Spoolman:
     def filaments(self) -> list[dict]:
         return self._req("GET", "/filament")
 
+    # SpoolmanDB (community filament database, served by Spoolman) ----------
+    def external_filaments(self) -> list[dict]:
+        with self._lock:
+            if self._ext is None or time.time() - self._ext_at > 6 * 3600:
+                self._ext = self._req("GET", "/external/filament")
+                self._ext_at = time.time()
+            return self._ext
+
+    def external_filament(self, external_id: str) -> dict | None:
+        return next((f for f in self.external_filaments() if f["id"] == external_id), None)
+
+    def import_external(self, external_id: str) -> int:
+        """Adds a SpoolmanDB filament (and its vendor) to Spoolman, or returns the one already there."""
+        for f in self.filaments():
+            if f.get("external_id") == external_id:
+                return f["id"]
+        ext = self.external_filament(external_id)
+        if not ext:
+            raise KeyError(external_id)
+        maker = ext["manufacturer"]
+        vendor_id = next(
+            (v["id"] for v in self._req("GET", "/vendor")
+             if v.get("external_id") == maker or (v.get("name") or "").lower() == maker.lower()),
+            None,
+        )
+        if vendor_id is None:
+            vendor_id = self._req("POST", "/vendor", json={"name": maker, "external_id": maker})["id"]
+        body: dict[str, Any] = {
+            "name": ext["name"],
+            "vendor_id": vendor_id,
+            "material": ext["material"],
+            "density": ext["density"],
+            "diameter": ext["diameter"],
+            "weight": ext.get("weight"),
+            "spool_weight": ext.get("spool_weight"),
+            "settings_extruder_temp": ext.get("extruder_temp"),
+            "settings_bed_temp": ext.get("bed_temp"),
+            "external_id": external_id,
+        }
+        if ext.get("color_hexes"):
+            body["multi_color_hexes"] = ",".join(ext["color_hexes"])
+            body["multi_color_direction"] = ext.get("multi_color_direction") or "coaxial"
+        elif ext.get("color_hex"):
+            body["color_hex"] = ext["color_hex"]
+        return self._req("POST", "/filament", json={k: v for k, v in body.items() if v is not None})["id"]
+
     def create_spool(self, filament_id: int, **fields: Any) -> dict:
         extra = {k: json.dumps(v) for k, v in (fields.pop("extra", None) or {}).items() if v}
         body = {"filament_id": filament_id, **{k: v for k, v in fields.items() if v is not None}}
@@ -185,6 +233,7 @@ def filament_summary(f: dict) -> dict:
         "weight": f.get("weight"),
         "spool_weight": f.get("spool_weight") or v.get("empty_spool_weight"),
         "bambu_info_idx": extra_value(f, "bambu_info_idx"),
+        "external_id": f.get("external_id"),
     }
 
 

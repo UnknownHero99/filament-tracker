@@ -81,6 +81,16 @@ def test_full_flow(env):
     # Same state again: no duplicate spool.
     push({"ams": {"ams": [{"id": "0", "tray": [{"id": "0", "remain": 99}]}]}})
     assert tr.store.slots(SERIAL)["0-0"]["spool_id"] == created["id"]
+    assert extra_value(created, "tray_uuid")
+
+    # Spool turned around: the AMS reads the tag on the other side (other UID, same tray UUID).
+    n_spools = len(sm.spools(force=True))
+    push({"ams": {"ams": [{"id": "0", "tray": [{"id": "0"}]}]}})
+    push({"ams": {"ams": [{"id": "0", "tray": [tray(0, tag_uid=os.urandom(4).hex().upper() + "00000000",
+                                                    tray_uuid=extra_value(created, "tray_uuid"))]}]}})
+    a1 = tr.store.slots(SERIAL)["0-0"]
+    assert a1["status"] == "auto" and a1["spool_id"] == created["id"]
+    assert len(sm.spools(force=True)) == n_spools  # no duplicate created
 
     # 2. Third-party spool with a cloned tag in A2 -> pending, then assigned manually.
     vendor = sm._req("POST", "/vendor", json={"name": "Test Vendor"})

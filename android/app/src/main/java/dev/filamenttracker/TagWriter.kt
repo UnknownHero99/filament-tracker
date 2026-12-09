@@ -9,6 +9,9 @@ class TagException(message: String) : Exception(message)
 
 /** A MIFARE Classic 1K dump (64 blocks) to write to a magic tag. */
 class TagJob(val name: String, val uid: String, val blocks: List<ByteArray>) {
+    /** Old keys of a reused tag, kept so a retry after an interrupted write can still unlock it. */
+    var unlockKeys: List<Pair<ByteArray, ByteArray>>? = null
+
     fun keyA(sector: Int): ByteArray = blocks[sector * 4 + 3].copyOfRange(0, 6)
     fun keyB(sector: Int): ByteArray = blocks[sector * 4 + 3].copyOfRange(10, 16)
 
@@ -54,12 +57,19 @@ fun ByteArray.toHex(): String = joinToString("") { "%02X".format(it) }
 /**
  * Writes Bambu dumps to Gen2 / CUID ("direct write") magic tags.
  *
- * Bambu's sector trailers make every sector read-only once written, so the order matters:
- * block 0 (the UID) is written first. If the tag isn't a magic tag, that write fails before
- * anything else on the tag has been changed.
+ * Block 0 (the UID) is written first: if the tag isn't a magic tag, that write fails before the rest
+ * of the tag has been changed.
+ *
+ * Reusing tags: Bambu's trailers (access bits 87 87 87) make data blocks and keys read-only, but
+ * still let key B rewrite the access bits. So a tag written earlier is unlocked per sector with its
+ * old key B: first the access bits are opened up (7F 07 88: key B may write the keys), then the
+ * trailer is reset to factory keys and access bits. The old keys come from the server, which only
+ * hands them out for tags this app wrote.
  */
 object TagWriter {
     private val DEFAULT_KEY = ByteArray(6) { 0xFF.toByte() }
+    private val UNLOCK_ACCESS = hexToBytes("7F078869")
+    private val FACTORY_TRAILER = hexToBytes("FFFFFFFFFFFF" + "FF078069" + "FFFFFFFFFFFF")
 
     private enum class Auth { DEFAULT, DUMP, NONE }
 
@@ -67,7 +77,12 @@ object TagWriter {
         MifareClassic.get(tag)
             ?: throw TagException("Not a MIFARE Classic tag, or this phone's NFC chip can't read MIFARE Classic.")
 
-    fun write(tag: Tag, job: TagJob, progress: (step: Int, total: Int, message: String) -> Unit) {
+    fun write(
+        tag: Tag,
+        job: TagJob,
+        oldKeys: (uid: String) -> List<Pair<ByteArray, ByteArray>>?,
+        progress: (step: Int, total: Int, message: String) -> Unit,
+    ) {
         val mfc = mifareOf(tag)
         try {
             mfc.connect()
@@ -76,17 +91,42 @@ object TagWriter {
             }
             for (sector in 0 until 16) {
                 progress(sector, 16, "Writing sector ${sector + 1} of 16…")
-                when (authenticate(mfc, sector, job)) {
-                    Auth.DEFAULT -> writeSector(mfc, sector, job)
+                var auth = authenticate(mfc, sector, job)
+                var originalTrailer: ByteArray? = null
+                if (auth == Auth.NONE) {
+                    val keys = job.unlockKeys ?: oldKeys(tag.id.toHex())?.also { job.unlockKeys = it }
+                    if (keys != null) {
+                        progress(sector, 16, "Unlocking sector ${sector + 1} of 16 for reuse…")
+                        originalTrailer = unlockSector(mfc, sector, keys[sector].first, keys[sector].second)
+                        auth = authenticate(mfc, sector, job)
+                    }
+                }
+                when (auth) {
+                    Auth.DEFAULT -> try {
+                        writeSector(mfc, sector, job)
+                    } catch (e: TagException) {
+                        // Block 0 refused (not a magic tag): lock sector 0 again as it was before.
+                        if (sector == 0 && originalTrailer != null) restoreTrailer(mfc, originalTrailer)
+                        throw e
+                    }
                     Auth.DUMP -> {
-                        // Already written by an earlier (interrupted) attempt: just check it.
+                        // Already written by an earlier (interrupted) attempt: keep it if it matches,
+                        // otherwise unlock it with these keys and write it again.
                         if (!sectorMatches(mfc, sector, job)) {
-                            throw TagException("Sector $sector is already locked with different data. This tag can't be reused.")
+                            unlockSector(mfc, sector, job.keyA(sector), job.keyB(sector))
+                            if (authenticate(mfc, sector, job) != Auth.DEFAULT) {
+                                throw TagException("Sector $sector couldn't be unlocked.")
+                            }
+                            writeSector(mfc, sector, job)
                         }
                     }
                     Auth.NONE -> throw TagException(
-                        if (sector == 0) "This tag isn't blank (sector 0 uses unknown keys). Use a new Gen2/CUID magic tag."
-                        else "Sector $sector uses unknown keys. Use a new Gen2/CUID magic tag."
+                        if (job.unlockKeys == null) {
+                            "This tag isn't blank and wasn't written by Filament Tracker, so its keys are unknown. " +
+                                "Use a blank Gen2/CUID tag, or one this app wrote before."
+                        } else {
+                            "Sector $sector couldn't be unlocked with the tag's old keys."
+                        }
                     )
                 }
             }
@@ -97,6 +137,40 @@ object TagWriter {
             throw TagException("Lost the tag (${e.message ?: "I/O error"}). Hold it still against the phone and try again.")
         } finally {
             try { mfc.close() } catch (_: IOException) {}
+        }
+    }
+
+    /** Turns a sector locked with Bambu's access bits back into a factory-blank one.
+     *  Returns the original trailer (keys + access bits) so it can be put back if needed. */
+    private fun unlockSector(mfc: MifareClassic, sector: Int, keyA: ByteArray, keyB: ByteArray): ByteArray {
+        val trailer = mfc.sectorToBlock(sector) + 3
+        if (!tryAuth(mfc, sector, keyB, useB = true)) {
+            throw TagException("Sector $sector: the tag's old key B doesn't work, so it can't be unlocked.")
+        }
+        val original = try {
+            keyA + mfc.readBlock(trailer).copyOfRange(6, 10) + keyB // keys read back as zeros
+        } catch (e: IOException) {
+            throw TagException("Sector $sector: couldn't read its access bits (${e.message ?: "I/O error"}).")
+        }
+        try {
+            // Step 1: only the access bits are writable - open them so key B may change the keys.
+            mfc.writeBlock(trailer, keyA + UNLOCK_ACCESS + keyB)
+            if (!tryAuth(mfc, sector, keyB, useB = true)) {
+                throw TagException("Sector $sector: lost access while unlocking. Tap the tag again to retry.")
+            }
+            // Step 2: back to factory keys and access bits.
+            mfc.writeBlock(trailer, FACTORY_TRAILER)
+        } catch (e: IOException) {
+            throw TagException("Sector $sector refused to unlock (${e.message ?: "I/O error"}). This tag may not support being reused.")
+        }
+        return original
+    }
+
+    private fun restoreTrailer(mfc: MifareClassic, original: ByteArray) {
+        try {
+            if (tryAuth(mfc, 0, DEFAULT_KEY, useB = false)) mfc.writeBlock(3, original)
+        } catch (_: Exception) {
+            // best effort; the error about block 0 is what the user needs to see
         }
     }
 

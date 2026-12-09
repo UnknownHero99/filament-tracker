@@ -14,8 +14,9 @@ import struct
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 
-from .util import color_distance, norm_hex_color, uid_variants
+from .util import color_distance, norm_hex_color, norm_uid, uid_variants
 
 log = logging.getLogger(__name__)
 
@@ -197,7 +198,7 @@ def to_bin(blocks: list[bytes | None]) -> bytes:
 
 
 # Library ---------------------------------------------------------------------
-SCAN_INTERVAL = 120  # seconds between automatic rescans of the dumps folder
+SCAN_INTERVAL = 600  # seconds between background rescans (picks up files copied into dumps/ by hand)
 _PM3_NAME = re.compile(r"^hf-mf-([0-9A-Fa-f]{8,14})")
 
 
@@ -222,6 +223,11 @@ class DumpEntry:
     color_name: str | None = None
     search: str = ""
 
+    @cached_property
+    def tray_uuid(self) -> str | None:
+        """Shared by both tags of a real spool (block 9). Cached: it's looked up a lot."""
+        return norm_uid(self.info.get("tray_uuid"))
+
     @property
     def name(self) -> str:
         i = self.info
@@ -234,6 +240,7 @@ class DumpEntry:
             "path": self.path,
             "files": self.files,
             "uid": self.uid,
+            "tray_uuid": self.tray_uuid,
             "name": self.name,
             "color_name": self.color_name,
             "material": i["filament_type"],
@@ -259,6 +266,112 @@ def _dump_id(blocks: list[bytes | None]) -> str:
     return h.hexdigest()[:12]
 
 
+@dataclass
+class DumpGroup:
+    """All dumps of one filament variant (material + type + color)."""
+
+    id: str
+    material: str
+    type_name: str
+    color_name: str | None
+    color_hex: str | None
+    material_id: str
+    dumps: list[DumpEntry] = field(default_factory=list)
+    search: str = ""
+    writable: list[DumpEntry] = field(default_factory=list)
+    partnered: set[str] = field(default_factory=set)
+    pair_count: int = 0
+
+    @property
+    def label(self) -> str:
+        color = self.color_name or (f"#{self.color_hex}" if self.color_hex else "unknown color")
+        return f"{self.type_name} · {color}"
+
+    def matches(self, tokens: list[str]) -> bool:
+        return all(t in self.search or any(t in d.uid.lower() for d in self.dumps) for t in tokens)
+
+    def finalize(self) -> None:
+        """Precompute what doesn't change between requests (called once per scan)."""
+        self.writable = [d for d in self.dumps if not d.problems]
+        uids_by_tray: dict[str, set[str]] = {}
+        for d in self.writable:
+            if d.tray_uuid:
+                uids_by_tray.setdefault(d.tray_uuid, set()).add(d.uid)
+        self.partnered = {d.id for d in self.writable if d.tray_uuid and len(uids_by_tray[d.tray_uuid]) > 1}
+        self.pair_count = sum(1 for v in uids_by_tray.values() if len(v) > 1)
+
+    def has_partner(self, d: DumpEntry) -> bool:
+        """The other tag of the same real spool is in this group too."""
+        return d.id in self.partnered
+
+    def counts(self, used: dict[str, list[int]], written: dict[str, dict]) -> dict:
+        if not used and not written:
+            on_spools, unused = 0, len(self.writable)
+        else:
+            on_spools = sum(1 for d in self.dumps if is_used(d, used))
+            unused = sum(1 for d in self.writable if not is_used(d, used) and not written_info(d, written))
+        return {
+            "dumps": len(self.dumps),
+            "writable": len(self.writable),
+            "pairs": self.pair_count,
+            "on_spools": on_spools,
+            "unused": unused,
+        }
+
+    def summary(self, used: dict[str, list[int]], written: dict[str, dict]) -> dict:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "material": self.material,
+            "type": self.type_name,
+            "color_name": self.color_name,
+            "color_hex": self.color_hex,
+            "material_id": self.material_id,
+            **self.counts(used, written),
+        }
+
+
+def group_key(e: DumpEntry) -> tuple[str, str, str]:
+    color = e.color_name or (e.info["color_hex"] or "")
+    return (e.info["filament_type"] or "", e.name, color)
+
+
+def is_used(d: DumpEntry, used: dict[str, list[int]]) -> bool:
+    """On a spool already - by its UID or because its partner tag (same tray UUID) is."""
+    return bool(used.get(d.uid) or (d.tray_uuid and used.get(d.tray_uuid)))
+
+
+def written_info(d: DumpEntry, written: dict[str, dict]) -> dict | None:
+    return written.get(d.uid) or (written.get(d.tray_uuid) if d.tray_uuid else None)
+
+
+def rotation_order(
+    group: DumpGroup, used: dict[str, list[int]], written: dict[str, dict], skip: set[str] | None = None
+) -> list[DumpEntry]:
+    """Writable dumps of a filament variant in the order rotation hands them out.
+
+    A dump counts as taken when it or its partner tag (same tray UUID = other side of the same
+    real spool) is on a spool or was written. Order: untaken dumps that have a partner (so both
+    sides of the new spool can get a real pair) -> other untaken dumps -> written before but not on
+    a spool (least recently written first) -> on a spool. Ties are broken by UID so it's stable.
+    """
+    skip = {u.upper() for u in (skip or set())}
+
+    def rank(d: DumpEntry):
+        w = written_info(d, written)
+        return (is_used(d, used), w is not None, (w or {}).get("time", 0), not group.has_partner(d), d.uid)
+
+    return sorted((d for d in group.writable if d.uid not in skip), key=rank)
+
+
+def pick_next(
+    group: DumpGroup, used: dict[str, list[int]], written: dict[str, dict], skip: set[str] | None = None
+) -> DumpEntry | None:
+    """Rotation: the next dump to write for this filament variant (see rotation_order)."""
+    order = rotation_order(group, used, written, skip)
+    return order[0] if order else None
+
+
 class DumpLibrary:
     """Index of all dumps below `root`. Rescans at most every SCAN_INTERVAL seconds;
     unchanged files are not parsed again."""
@@ -273,6 +386,10 @@ class DumpLibrary:
         self._sorted: list[DumpEntry] = []
         self._by_uid: dict[str, list[DumpEntry]] = {}
         self._materials: list[str] = []
+        self._groups: dict[str, DumpGroup] = {}
+        self._group_list: list[DumpGroup] = []
+        self._group_by_dump: dict[str, DumpGroup] = {}
+        self._by_tray: dict[str, list[DumpEntry]] = {}
         self._last_scan = 0.0
         self.scanning = False
         self.errors: dict[str, str] = {}
@@ -325,8 +442,18 @@ class DumpLibrary:
         return seen
 
     def scan(self, force: bool = False, wait: bool = False) -> None:
+        """Make sure the index is fresh. Requests never wait for a periodic rescan: once an index
+        exists, a stale one is refreshed in the background while the old one keeps being served."""
         if not force and self._last_scan and time.time() - self._last_scan < SCAN_INTERVAL:
             return
+        if self._last_scan and not force and not wait:
+            if not self.scanning:
+                self._last_scan = time.time()  # don't start a second background scan meanwhile
+                threading.Thread(target=self._scan, daemon=True, name="dump-rescan").start()
+            return
+        self._scan(wait=wait or not self._last_scan)
+
+    def _scan(self, wait: bool = True) -> None:
         if not self._scan_lock.acquire(blocking=wait):
             return  # another thread is scanning; keep serving the current index
         try:
@@ -361,7 +488,33 @@ class DumpLibrary:
             by_uid: dict[str, list[DumpEntry]] = {}
             for e in ordered:
                 by_uid.setdefault(e.uid, []).append(e)
+            groups: dict[tuple, DumpGroup] = {}
+            for e in ordered:
+                key = group_key(e)
+                g = groups.get(key)
+                if g is None:
+                    g = groups[key] = DumpGroup(
+                        id=hashlib.sha1("|".join(key).encode()).hexdigest()[:10],
+                        material=key[0],
+                        type_name=key[1],
+                        color_name=e.color_name,
+                        color_hex=e.info["color_hex"],
+                        material_id=e.info["material_id"],
+                    )
+                    g.search = " ".join(x for x in (key[0], key[1], e.color_name, e.info["color_hex"], e.info["material_id"]) if x).lower()
+                g.dumps.append(e)
+            group_list = sorted(groups.values(), key=lambda g: (g.material, g.type_name, g.color_name or g.color_hex or ""))
+            for g in group_list:
+                g.finalize()
             with self._lock:
+                self._groups = {g.id: g for g in group_list}
+                self._group_list = group_list
+                self._group_by_dump = {e.id: g for g in group_list for e in g.dumps}
+                by_tray: dict[str, list[DumpEntry]] = {}
+                for e in ordered:
+                    if e.tray_uuid:
+                        by_tray.setdefault(e.tray_uuid, []).append(e)
+                self._by_tray = by_tray
                 self._entries = entries
                 self._sorted = ordered
                 self._by_uid = by_uid
@@ -421,6 +574,67 @@ class DumpLibrary:
                 color_distance(e.info["color_hex"], color) if color else 0,
             ))
         return len(res), res[offset : offset + limit]
+
+    def by_tray_uuid(self, tray_uuid: str | None) -> list[DumpEntry]:
+        tu = norm_uid(tray_uuid)
+        if not tu:
+            return []
+        self.scan()
+        with self._lock:
+            return list(self._by_tray.get(tu, []))
+
+    def partner(self, entry: DumpEntry) -> DumpEntry | None:
+        """The other tag of the same real spool (same tray UUID, different UID), if it was dumped too."""
+        others = [e for e in self.by_tray_uuid(entry.tray_uuid) if e.uid != entry.uid and not e.problems]
+        return others[0] if others else None
+
+    def group(self, group_id: str) -> DumpGroup | None:
+        self.scan()
+        with self._lock:
+            return self._groups.get(group_id)
+
+    def group_of(self, entry: DumpEntry) -> DumpGroup | None:
+        self.scan()
+        with self._lock:
+            return self._group_by_dump.get(entry.id)
+
+    def query_groups(
+        self,
+        q: str = "",
+        material: str = "",
+        color: str | None = None,
+        prefer_material: str | None = None,
+        used: dict[str, list[int]] | None = None,
+        written: dict[str, dict] | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> tuple[int, list[DumpGroup]]:
+        """Filter + page the filament variants. With `color`/`prefer_material` the best variants for a
+        spool come first: same material, still has unused dumps, closest color."""
+        self.scan()
+        used, written = used or {}, written or {}
+        tokens = q.lower().split()
+        with self._lock:
+            groups = list(self._group_list)
+        res = [g for g in groups if (not material or g.material == material) and g.matches(tokens)]
+        if color or prefer_material:
+            pm = (prefer_material or "").upper()
+            res.sort(key=lambda g: (
+                bool(pm) and g.material.upper() != pm,
+                g.counts(used, written)["unused"] == 0,
+                color_distance(g.color_hex, color) if color else 0,
+            ))
+        return len(res), res[offset : offset + limit]
+
+    def group_count(self) -> int:
+        self.scan()
+        with self._lock:
+            return len(self._group_list)
+
+    def dump_count(self) -> int:
+        self.scan()
+        with self._lock:
+            return len(self._sorted)
 
     def save_upload(self, filename: str, content: bytes) -> DumpEntry:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(filename)).strip("._") or "dump.bin"

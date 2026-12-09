@@ -138,3 +138,90 @@ def test_library_layout_color_names_and_query(tmp_path):
     assert page[0].uid != "22222222"
     assert lib.by_uid("11111111")[0].color_name == "Black"
     assert lib.materials() == ["PETG", "PLA"]
+
+
+def _library(tmp_path, tags):
+    for mat, typ, color, uid, rgba in tags:
+        d = tmp_path / "bambu-library" / mat / typ / color / uid
+        d.mkdir(parents=True)
+        (d / f"hf-mf-{uid}-dump.bin").write_bytes(make_bin(uid=bytes.fromhex(uid), material=mat, detailed=typ, rgba=rgba))
+    return DumpLibrary(str(tmp_path))
+
+
+def test_groups_by_material_type_color(tmp_path):
+    lib = _library(tmp_path, [
+        ("PLA", "PLA Basic", "Black", "11111111", "000000FF"),
+        ("PLA", "PLA Basic", "Black", "22222222", "000000FF"),
+        ("PLA", "PLA Basic", "Black", "33333333", "000000FF"),
+        ("PLA", "PLA Basic", "Orange", "44444444", "FF6A13FF"),
+        ("PETG", "PETG HF", "Black", "55555555", "000000FF"),
+    ])
+    total, groups = lib.query_groups()
+    assert total == 3 and lib.group_count() == 3
+    black = next(g for g in groups if g.label == "PLA Basic · Black")
+    assert len(black.dumps) == 3 and black.material == "PLA"
+    assert lib.query_groups(q="black")[0] == 2
+    assert lib.query_groups(q="4444")[1][0].label == "PLA Basic · Orange"  # UID search finds the group
+    assert lib.query_groups(material="PETG")[0] == 1
+    assert lib.group_of(black.dumps[0]) is black
+    assert black.counts({"11111111": [3]}, {"22222222": {"time": 1}}) == {"dumps": 3, "writable": 3, "pairs": 0, "on_spools": 1, "unused": 1}
+
+    # Best variants for a black PLA spool: PLA Basic Black first, PETG last.
+    _, ranked = lib.query_groups(prefer_material="PLA", color="101010")
+    assert ranked[0].label == "PLA Basic · Black" and ranked[-1].material == "PETG"
+    # ...unless every black PLA dump is already used: then the variant with free dumps wins.
+    used_all = {u: [1] for u in ("11111111", "22222222", "33333333")}
+    _, ranked = lib.query_groups(prefer_material="PLA", color="101010", used=used_all)
+    assert ranked[0].label == "PLA Basic · Orange"
+
+
+def test_rotation_prefers_fresh_then_least_recently_written(tmp_path):
+    from app.dumps import pick_next
+
+    lib = _library(tmp_path, [("PLA", "PLA Basic", "Black", u, "000000FF") for u in ("11111111", "22222222", "33333333")])
+    g = lib.query_groups()[1][0]
+    used, written = {}, {}
+    order = []
+    for t in range(3):  # write three tags in a row: three different dumps
+        d = pick_next(g, used, written)
+        order.append(d.uid)
+        written[d.uid] = {"time": 100 + t}
+    assert sorted(order) == ["11111111", "22222222", "33333333"] and len(set(order)) == 3
+    # All written once: next is the least recently written that isn't on a spool.
+    used = {order[0]: [7]}
+    assert pick_next(g, used, written).uid == order[1]
+    assert pick_next(g, used, written, skip={order[1]}).uid == order[2]
+    assert pick_next(g, used, written, skip=set(order)) is None
+
+
+def test_pairs_tray_uuid_and_pair_aware_rotation(tmp_path):
+    from app.dumps import is_used, pick_next, written_info
+
+    t1, t3 = bytes.fromhex("A1" * 16), bytes.fromhex("C3" * 16)
+    root = tmp_path / "bambu-library" / "PLA" / "PLA Basic" / "Black"
+    tags = [("10000001", t1), ("10000002", t1), ("20000000", None), ("30000001", t3), ("30000002", t3)]
+    for uid, tu in tags:
+        d = root / uid
+        d.mkdir(parents=True)
+        (d / f"hf-mf-{uid}-dump.bin").write_bytes(make_bin(uid=bytes.fromhex(uid), rgba="000000FF", tray_uuid=tu))
+    lib = DumpLibrary(str(tmp_path))
+    g = lib.query_groups()[1][0]
+    a1 = lib.by_uid("10000001")[0]
+    assert a1.tray_uuid == "A1" * 16
+    assert lib.partner(a1).uid == "10000002"
+    assert lib.partner(lib.by_uid("20000000")[0]) is None
+    assert g.counts({}, {})["pairs"] == 2
+
+    # Fresh library: a dump with a partner first, so both sides get a real pair.
+    first = pick_next(g, {}, {})
+    assert first.uid == "10000001"
+    # Both tags of that spool written -> its whole pair is taken, next comes from the other pair.
+    written = {"10000001": {"time": 1, "tray_uuid": "A1" * 16}, "10000002": {"time": 2, "tray_uuid": "A1" * 16},
+               "A1" * 16: {"time": 2}}
+    assert written_info(lib.by_uid("10000002")[0], written)
+    assert pick_next(g, {}, written).uid == "30000001"
+    # A spool carrying one half of pair 3 (by tray UUID) takes the other half too.
+    used = {"C3" * 16: [9]}
+    assert is_used(lib.by_uid("30000002")[0], used)
+    assert pick_next(g, used, written).uid == "20000000"
+    assert g.counts(used, written)["unused"] == 1

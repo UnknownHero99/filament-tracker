@@ -25,6 +25,8 @@ import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : ComponentActivity() {
 
@@ -203,7 +205,7 @@ class MainActivity : ComponentActivity() {
                 stopMode()
             }
             is Mode.Write -> try {
-                TagWriter.write(tag, m.job) { step, total, msg ->
+                TagWriter.write(tag, m.job, ::fetchOldKeys) { step, total, msg ->
                     emit(JSONObject().put("type", "progress").put("step", step).put("total", total).put("message", msg))
                 }
                 mode = Mode.Idle
@@ -223,6 +225,25 @@ class MainActivity : ComponentActivity() {
                 emit(JSONObject().put("type", "error").put("message", e.message + "\n\nTap again to retry the check."))
             }
             Mode.Idle -> Unit
+        }
+    }
+
+    /** Keys of a tag this app wrote before (for reusing it). Runs on the NFC thread, so blocking is fine. */
+    private fun fetchOldKeys(uid: String): List<Pair<ByteArray, ByteArray>>? {
+        val base = serverUrl() ?: return null
+        return try {
+            val conn = URL("$base/api/tags/$uid/keys").openConnection() as HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            if (conn.responseCode != 200) return null
+            val keys = JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).getJSONArray("keys")
+            if (keys.length() != 16) return null
+            (0 until 16).map {
+                val k = keys.getJSONObject(it)
+                hexToBytes(k.getString("a")) to hexToBytes(k.getString("b"))
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 

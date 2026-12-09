@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from typing import Any
 
 HISTORY_LIMIT = 300
@@ -15,7 +16,7 @@ class StateStore:
         os.makedirs(data_dir, exist_ok=True)
         self.path = os.path.join(data_dir, "state.json")
         self.lock = threading.RLock()
-        self.data: dict[str, Any] = {"slots": {}, "jobs": {}, "history": []}
+        self.data: dict[str, Any] = {"slots": {}, "jobs": {}, "history": [], "written": {}}
         if os.path.isfile(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
@@ -60,3 +61,16 @@ class StateStore:
     def history(self) -> list[dict]:
         with self.lock:
             return list(self.data["history"])
+
+    # Written tags (for dump rotation) ----------------------------------------------
+    def mark_written(self, uid: str, dump_id: str, spool_id: int | None, tray_uuid: str | None = None) -> None:
+        with self.lock:
+            w = self.data.setdefault("written", {})
+            prev = w.get(uid) or {}
+            w[uid] = {"time": time.time(), "dump_id": dump_id, "spool_id": spool_id, "tray_uuid": tray_uuid,
+                      "count": prev.get("count", 0) + 1}
+            self.save()
+
+    def written(self) -> dict[str, dict]:
+        with self.lock:
+            return dict(self.data.get("written") or {})

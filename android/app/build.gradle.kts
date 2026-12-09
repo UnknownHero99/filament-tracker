@@ -11,8 +11,19 @@ android {
         applicationId = "dev.filamenttracker"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        // CI sets these from the run number, so every published APK installs as an update.
+        versionCode = (System.getenv("VERSION_CODE") ?: "0").toInt() + 100
+        versionName = System.getenv("VERSION_NAME") ?: "1.1"
+    }
+
+    // One fixed key for every build (created by build-apk.sh), so new APKs install as updates.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("../keystore/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {

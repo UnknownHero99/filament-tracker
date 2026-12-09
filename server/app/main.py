@@ -9,13 +9,14 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .config import load_config
-from .dumps import DumpError, DumpLibrary, to_bin, to_mct
+from .dumps import DumpError, DumpLibrary, pick_next, rotation_order, to_bin, to_mct, written_info
 from .library import LibrarySync
-from .spoolman import Spoolman, spool_summary
+from .spoolman import Spoolman, extra_value, spool_summary
 from .state import StateStore
 from .tracker import Tracker
 from .util import norm_uid, uid_variants
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Filament Tracker", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 @app.middleware("http")
@@ -139,26 +141,46 @@ class TagLinkBody(BaseModel):
 
 @app.post("/api/spools/{spool_id}/tag")
 def link_tag(spool_id: int, body: TagLinkBody):
+    if body.uid is None and body.dump_id is None:  # unlink everything
+        spoolman.set_extra(spool_id, tag_uid=None, tag_dump=None, tray_uuid=None)
+        return spool_summary(spoolman.get_spool(spool_id))
     uid = norm_uid(body.uid)
-    dump_name = None
-    if body.dump_id:
-        d = dumps.get(body.dump_id)
-        if not d:
-            raise HTTPException(404, "unknown dump")
-        dump_name = f"{d.name} ({d.path})"
-        uid = uid or d.uid
-    spoolman.set_extra(spool_id, tag_uid=uid, tag_dump=dump_name)
+    known = dumps.get(body.dump_id) if body.dump_id else (dumps.by_uid(uid) or [None])[0]
+    if body.dump_id and not known:
+        raise HTTPException(404, "unknown dump")
+    values: dict = {"tag_uid": uid or (known.uid if known else None)}
+    if known:
+        values["tray_uuid"] = known.tray_uuid
+        if body.dump_id:
+            values["tag_dump"] = f"{known.name} ({known.path})"
+    spoolman.set_extra(spool_id, **values)
     return spool_summary(spoolman.get_spool(spool_id))
 
 
 # Tags & dumps ------------------------------------------------------------------
 def _used_index() -> dict[str, list[int]]:
-    """Tag UID -> ids of spools carrying it."""
+    """Tag UID / tray UUID -> ids of spools carrying it."""
     used: dict[str, list[int]] = {}
     for s in spoolman.spools() if spoolman.ready else []:
-        for v in uid_variants(spool_summary(s)["tag_uid"]):
-            used.setdefault(v, []).append(s["id"])
+        summary = spool_summary(s)
+        keys = set(uid_variants(summary["tag_uid"]))
+        if norm_uid(summary["tray_uuid"]):
+            keys.add(norm_uid(summary["tray_uuid"]))
+        for k in keys:
+            used.setdefault(k, []).append(s["id"])
     return used
+
+
+def _written_index() -> dict[str, dict]:
+    """Written tags by UID and by tray UUID (so the partner tag of a written dump counts as taken)."""
+    out: dict[str, dict] = {}
+    for uid, info in store.written().items():
+        out[uid] = info
+        if info.get("tray_uuid"):
+            prev = out.get(info["tray_uuid"])
+            if not prev or prev.get("time", 0) < info.get("time", 0):
+                out[info["tray_uuid"]] = info
+    return out
 
 
 @app.get("/api/dumps")
@@ -179,7 +201,7 @@ def list_dumps(
     errors = dumps.errors
     return {
         "total": total,
-        "count": len(dumps.list()),
+        "count": dumps.dump_count(),
         "dumps": [{**d.summary(), "used_by": used.get(d.uid, [])} for d in page],
         "materials": dumps.materials(),
         "scanning": dumps.scanning,
@@ -195,10 +217,110 @@ def _dump_or_404(dump_id: str):
     return d
 
 
+def _dump_detail(d, used: dict, written: dict) -> dict:
+    g = dumps.group_of(d)
+    partner = dumps.partner(d)
+    return {
+        **d.detail(),
+        "used_by": used.get(d.uid, []) or (used.get(d.tray_uuid, []) if d.tray_uuid else []),
+        "written": written_info(d, written),
+        "group": g.summary(used, written) if g else None,
+        "partner_id": partner.id if partner else None,
+    }
+
+
 @app.get("/api/dumps/{dump_id}")
 def get_dump(dump_id: str):
+    return _dump_detail(_dump_or_404(dump_id), _used_index(), _written_index())
+
+
+class WrittenBody(BaseModel):
+    spool_id: int | None = None
+
+
+@app.post("/api/dumps/{dump_id}/written")
+def dump_written(dump_id: str, body: WrittenBody):
+    """Called by the app after a tag was written: remembers it for rotation and links the spool."""
     d = _dump_or_404(dump_id)
-    return {**d.detail(), "used_by": _used_index().get(d.uid, [])}
+    store.mark_written(d.uid, d.id, body.spool_id, d.tray_uuid)
+    if body.spool_id:
+        spool = spoolman.get_spool(body.spool_id)
+        link = {"tray_uuid": d.tray_uuid, "tag_dump": f"{d.name}{' · ' + d.color_name if d.color_name else ''} ({d.path})"}
+        # Keep the first tag's UID when the second side is written; the tray UUID covers both.
+        if not extra_value(spool, "tag_uid") or norm_uid(extra_value(spool, "tray_uuid")) != d.tray_uuid:
+            link["tag_uid"] = d.uid
+        spoolman.set_extra(body.spool_id, **link)
+    return {"ok": True}
+
+
+# Filament variants (dumps grouped by material + type + color) -----------------
+def _group_or_404(group_id: str):
+    g = dumps.group(group_id)
+    if not g:
+        raise HTTPException(404, "unknown group")
+    return g
+
+
+@app.get("/api/groups")
+def list_groups(
+    q: str = "",
+    material: str = "",
+    color: str | None = None,
+    prefer_material: str | None = None,
+    offset: int = 0,
+    limit: int = 100,
+):
+    used, written = _used_index(), _written_index()
+    total, page = dumps.query_groups(
+        q=q, material=material, color=color, prefer_material=prefer_material, used=used, written=written,
+        offset=max(0, offset), limit=max(1, min(limit, 500)),
+    )
+    errors = dumps.errors
+    return {
+        "total": total,
+        "count": dumps.group_count(),
+        "dump_count": dumps.dump_count(),
+        "groups": [g.summary(used, written) for g in page],
+        "materials": dumps.materials(),
+        "scanning": dumps.scanning,
+        "error_count": len(errors),
+        "errors": dict(list(errors.items())[:50]),
+    }
+
+
+@app.get("/api/groups/{group_id}")
+def get_group(group_id: str, limit: int = 60):
+    """A filament variant with its dumps in rotation order (the next one to be written first)."""
+    g = _group_or_404(group_id)
+    used, written = _used_index(), _written_index()
+    order = rotation_order(g, used, written)
+    taken_or_broken = [d for d in g.dumps if d.problems]
+    listed = order + taken_or_broken
+    return {
+        **g.summary(used, written),
+        "next": order[0].id if order else None,
+        "items_total": len(listed),
+        "items": [
+            {
+                "id": d.id, "uid": d.uid, "name": d.name, "color_name": d.color_name, "color_hex": d.info["color_hex"],
+                "material_id": d.info["material_id"], "weight_g": d.info["spool_weight_g"], "path": d.path,
+                "writable": not d.problems, "partner": g.has_partner(d), "written": written_info(d, written),
+                "used_by": used.get(d.uid, []) or (used.get(d.tray_uuid, []) if d.tray_uuid else []),
+            }
+            for d in listed[: max(1, min(limit, 2000))]
+        ],
+    }
+
+
+@app.get("/api/groups/{group_id}/next")
+def next_in_group(group_id: str, skip: str = ""):
+    """The dump to write next for this variant (rotation). `skip` = comma-separated UIDs to pass over."""
+    g = _group_or_404(group_id)
+    used, written = _used_index(), _written_index()
+    d = pick_next(g, used, written, {u for u in skip.split(",") if u})
+    if not d:
+        raise HTTPException(404, "No writable dump left in this group")
+    return _dump_detail(d, used, written)
 
 
 @app.get("/api/library")
@@ -240,11 +362,41 @@ async def upload_dumps(files: list[UploadFile] = File(...)):
     return results
 
 
+def _spools_for_uid(uid: str) -> list[dict]:
+    found = {s["id"]: s for s in spoolman.spools_by_uid(uid)}
+    # A scanned tag only gives its UID; if it's a known dump, its tray UUID finds the spool too.
+    for d in dumps.by_uid(uid):
+        for s in spoolman.spools_by_tray_uuid(d.tray_uuid):
+            found.setdefault(s["id"], s)
+    return list(found.values())
+
+
+@app.get("/api/tags/{uid}/keys")
+def tag_keys(uid: str):
+    """Sector keys of a tag this app wrote earlier, so the Android app can unlock and reuse it.
+
+    Only UIDs recorded as written by this app are served: unlocking a genuine Bambu tag by accident
+    would damage it (its block 0 can't be rewritten).
+    """
+    u = norm_uid(uid)
+    written = store.written()
+    if not u or u not in written:
+        raise HTTPException(404, "This tag wasn't written by Filament Tracker, so its keys are unknown")
+    entry = dumps.get(written[u].get("dump_id") or "") or next((d for d in dumps.by_uid(u) if d.uid == u), None)
+    if not entry:
+        raise HTTPException(404, "The dump that was written to this tag is no longer in the library")
+    keys = []
+    for sector in range(16):
+        t = entry.blocks[sector * 4 + 3]
+        keys.append({"a": t[0:6].hex().upper(), "b": t[10:16].hex().upper()})
+    return {"uid": u, "dump_id": entry.id, "keys": keys}
+
+
 @app.get("/api/tags/{uid}")
 def lookup_tag(uid: str):
     return {
         "uid": norm_uid(uid),
-        "spools": [spool_summary(s) for s in spoolman.spools_by_uid(uid)] if spoolman.ready else [],
+        "spools": [spool_summary(s) for s in _spools_for_uid(uid)] if spoolman.ready else [],
         "dumps": [d.summary() for d in dumps.by_uid(uid)],
     }
 

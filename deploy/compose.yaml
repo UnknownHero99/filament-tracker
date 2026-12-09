@@ -1,0 +1,29 @@
+# Filament Tracker: keeps Spoolman in sync with the AMS, Bambu tag library + tag writer (web UI and
+# Android app). Image built by GitHub Actions from github.com/UnknownHero99/filament-tracker; it
+# includes the Android APK (served at /app.apk). Data lives on the Apps/filament-tracker dataset.
+# Update: redeploy/pull in Arcane. Public as filament.bajta.net through BunkerWeb (bunkerweb-site.env).
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  tracker:
+    image: ghcr.io/unknownhero99/filament-tracker:latest
+    pull_policy: always
+    restart: unless-stopped
+    mem_limit: 768m                   # ~200 MB with the full Bambu dump library indexed
+    security_opt: ["no-new-privileges=true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/info',timeout=3)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    environment:
+      TZ: Europe/Ljubljana
+    ports: ["7913:8000"]
+    volumes:
+      - /mnt/Apps/filament-tracker/config.yaml:/config/config.yaml:ro
+      - /mnt/Apps/filament-tracker/dumps:/dumps      # dump library (git clone) + your uploads
+      - /mnt/Apps/filament-tracker/data:/data        # state.json: slots, print history, written tags
+    logging: *logging

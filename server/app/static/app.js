@@ -350,7 +350,7 @@ async function openSpool(id) {
        ${s.tag_uid ? `<button class="btn ghost" id="spool-untag">Unlink tag</button>` : ""}
      </div>`
   );
-  $("#spool-write").onclick = () => chooseDumpForSpool(s);
+  $("#spool-write").onclick = () => chooseGroupForSpool(s);
   if ($("#spool-scan")) $("#spool-scan").onclick = () => scanTag((uid) => linkTag(s.id, { uid }));
   if ($("#spool-untag")) $("#spool-untag").onclick = () => linkTag(s.id, { uid: null, dump_id: null });
 }
@@ -366,38 +366,49 @@ async function linkTag(spoolId, body) {
   }
 }
 
-async function chooseDumpForSpool(spool) {
+async function chooseGroupForSpool(spool) {
   openSheet(
-    "Pick a dump to write",
-    `<p class="muted small" style="margin-top:0">The AMS shows the material/color stored in the dump, so pick one that
-       matches <strong>${esc(spool.name || spool.material)}</strong>. Unused dumps are listed first, so every spool keeps
-       its own UID.</p>
-     <input type="search" id="dp-search" placeholder="Search dumps…" style="margin-bottom:12px">
+    "Which filament should the tag say?",
+    `<p class="muted small" style="margin-top:0">The AMS shows the material and color stored on the tag, so pick the
+       variant that matches <strong>${esc(spool.name || spool.material)}</strong>. A fresh dump of that variant is
+       chosen for you, so every tag gets its own UID.</p>
+     <input type="search" id="dp-search" placeholder="Search filaments, e.g. matte black…" style="margin-bottom:12px">
      <div id="dp-list" class="list"></div>`
   );
   let seq = 0;
   const render = async () => {
     const mine = ++seq;
-    const params = new URLSearchParams({ q: $("#dp-search").value.trim(), writable: "true", limit: "60" });
+    const params = new URLSearchParams({ q: $("#dp-search").value.trim(), limit: "40" });
     if (spool.material) params.set("prefer_material", spool.material);
     if (spool.color_hex) params.set("color", spool.color_hex);
     let res;
     try {
-      res = await api(`/api/dumps?${params}`);
+      res = await api(`/api/groups?${params}`);
     } catch (e) {
       return toast(e.message, true);
     }
     if (mine !== seq || !$("#dp-list")) return;
     $("#dp-list").innerHTML =
-      res.dumps.map((d) => dumpRow(d, `data-pick="${esc(d.id)}"`)).join("") ||
-      `<div class="empty-state">No writable dumps. Download the library or upload dumps on the Tags tab.</div>`;
+      res.groups.map((g) => groupRow(g, `data-pick="${esc(g.id)}"`)).join("") ||
+      `<div class="empty-state">No dumps found. Download the library or upload dumps on the Tags tab.</div>`;
   };
   $("#dp-search").oninput = debounce(render, 250);
   $("#dp-list").onclick = (e) => {
     const b = e.target.closest("[data-pick]");
-    if (b) openWrite(b.dataset.pick, spool.id);
+    if (b) writeNextFromGroup(b.dataset.pick, spool.id);
   };
   render();
+}
+
+/** Rotation: ask the server for the next unused dump of a filament variant and open the write sheet. */
+async function writeNextFromGroup(groupId, spoolId, skip = []) {
+  try {
+    const params = new URLSearchParams({ skip: skip.join(",") });
+    const d = await api(`/api/groups/${encodeURIComponent(groupId)}/next?${params}`);
+    openWrite(d, spoolId, { groupId, skip });
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +419,7 @@ async function loadDumps() {
   const mine = ++dumpSeq;
   const params = new URLSearchParams({ q: $("#dump-search").value.trim(), material: state.material, limit: String(state.dumpLimit) });
   try {
-    const res = await api(`/api/dumps?${params}`);
+    const res = await api(`/api/groups?${params}`);
     if (mine !== dumpSeq) return; // a newer search is on its way
     state.dumpRes = res;
     renderDumps();
@@ -418,16 +429,58 @@ async function loadDumps() {
   loadLibrary();
 }
 
+function groupRow(g, attrs = "") {
+  const free = g.unused > 0
+    ? `<span class="pill ok">${g.unused} unused</span>`
+    : `<span class="pill warn" title="Every dump is on a spool or was written before">all used</span>`;
+  return `<button class="item" ${attrs}>${swatch(g.color_hex)}
+    <div class="grow"><div class="title">${esc(g.label)}</div>
+    <div class="sub">${esc([g.material, g.material_id, `${g.dumps} dump${g.dumps === 1 ? "" : "s"}`].filter(Boolean).join(" · "))}</div></div>
+    <div class="side">${free}${g.on_spools ? `<span class="muted small">${g.on_spools} on spools</span>` : ""}</div></button>`;
+}
+
+async function openGroup(id, all = false) {
+  let g;
+  try {
+    g = await api(`/api/groups/${encodeURIComponent(id)}${all ? "?limit=2000" : ""}`);
+  } catch (e) {
+    return toast(e.message, true);
+  }
+  const rows = g.items
+    .map((d) => dumpRow(d, `data-act="dump" data-id="${esc(d.id)}"`, d.id === g.next))
+    .join("");
+  openSheet(
+    g.label,
+    `<div class="stack">
+      <div class="row">${swatch(g.color_hex, "lg")}<div class="grow"><strong>${esc(g.label)}</strong>
+        <div class="muted small">${esc([g.material, g.material_id].filter(Boolean).join(" · "))}</div></div></div>
+      <div class="muted small">${g.dumps} dumps · ${g.pairs} complete spool pairs · ${g.unused} unused · ${g.on_spools} taken</div>
+      ${g.next
+        ? `<button class="btn" id="group-write">Write next tag</button>
+           <p class="muted small" style="margin:0">Uses a dump that isn't on any spool and hasn't been written yet,
+           so every tag you make for this filament gets its own UID.${g.unused ? "" : " All dumps have been used, so the least recently written one comes next."}</p>`
+        : `<div class="notice danger">None of these dumps can be written.</div>`}
+      <div><div class="section-label">Dumps, in rotation order</div><div class="list">${rows}</div>
+        ${g.items.length < g.items_total ? `<div class="row center" style="margin-top:10px"><button class="btn secondary small" id="group-all">Show all ${g.items_total}</button></div>` : ""}</div>
+    </div>`
+  );
+  if ($("#group-write")) $("#group-write").onclick = () => writeNextFromGroup(g.id, null);
+  if ($("#group-all")) $("#group-all").onclick = () => openGroup(g.id, true);
+}
+
 function dumpSource(d) {
   if (d.path.startsWith("bambu-library/")) return "Bambu library";
   if (d.path.startsWith("uploads/")) return "uploaded";
   return d.path;
 }
 
-function dumpRow(d, attrs = "") {
+function dumpRow(d, attrs = "", isNext = false) {
   const badges = [];
   if (!d.writable) badges.push(`<span class="pill danger">can't write</span>`);
-  else if (d.used_by.length) badges.push(`<span class="pill warn" title="Spools: ${d.used_by.join(", ")}">used ×${d.used_by.length}</span>`);
+  else if (d.used_by && d.used_by.length) badges.push(`<span class="pill warn" title="Spools: ${d.used_by.join(", ")}">on #${d.used_by.join(", #")}</span>`);
+  else if (d.written) badges.push(`<span class="pill" title="Written ${esc(timeAgo(d.written.time))}">written</span>`);
+  if (d.partner) badges.push(`<span class="pill" title="The other tag of the same real spool is in the library too">pair</span>`);
+  if (isNext) badges.push(`<span class="pill accent">next</span>`);
   const title = d.color_name ? `${d.name} · ${d.color_name}` : d.name;
   return `<button class="item" ${attrs}>${swatch(d.color_hex)}
     <div class="grow"><div class="title">${esc(title)}</div>
@@ -435,8 +488,24 @@ function dumpRow(d, attrs = "") {
     <div class="side"><span class="mono small">${esc(d.uid)}</span>${badges.join("")}</div></button>`;
 }
 
+const MIN_APP_VERSION = "1.1"; // bump when the web UI needs new Android bridge features
+
+function versionOlder(a, b) {
+  const pa = String(a || "0").split(".").map(Number), pb = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0);
+  }
+  return false;
+}
+
 function renderBanner() {
   const banner = $("#app-banner");
+  if (nfc && versionOlder(nfcInfo.version, MIN_APP_VERSION)) {
+    banner.innerHTML = `<div class="notice danger" style="margin-bottom:12px">This Android app is outdated
+      (${esc(nfcInfo.version || "?")}, needs ${MIN_APP_VERSION}). Reusing tags won't work until you update.
+      <a href="/app.apk">Download the new APK</a>. If Android says "App not installed", uninstall the old app first.</div>`;
+    return;
+  }
   if (!nfc) {
     banner.innerHTML = `<div class="notice info" style="margin-bottom:12px">Writing tags needs the Android app
       (this page inside it).${state.info && state.info.apk_available ? ` <a href="/app.apk">Download the APK</a>.` : " Build it as described in the README."}
@@ -459,17 +528,19 @@ function renderDumps() {
 
   const filtered = $("#dump-search").value.trim() || state.material;
   $("#dump-count").textContent = res.count
-    ? filtered ? `${res.total.toLocaleString()} of ${res.count.toLocaleString()} dumps` : `${res.count.toLocaleString()} dumps`
+    ? filtered
+      ? `${res.total.toLocaleString()} of ${res.count.toLocaleString()} filaments`
+      : `${res.count.toLocaleString()} filaments · ${res.dump_count.toLocaleString()} dumps`
     : "";
-  $("#dump-list").innerHTML = res.dumps.length
-    ? res.dumps.map((d) => dumpRow(d, `data-act="dump" data-id="${esc(d.id)}"`)).join("")
+  $("#dump-list").innerHTML = res.groups.length
+    ? res.groups.map((g) => groupRow(g, `data-act="group" data-id="${esc(g.id)}"`)).join("")
     : res.scanning && !res.count
       ? `<div class="card empty-state"><h3>Indexing dumps…</h3>This takes a few seconds the first time.</div>`
       : `<div class="card empty-state"><h3>${res.count ? "No match" : "No dumps yet"}</h3>
        ${res.count ? "" : `Download the Bambu library above, upload .bin / .json / .nfc dumps, or copy them into the <span class="mono">dumps/</span> folder on the server.`}</div>`;
   const more = $("#dump-more");
-  more.hidden = res.dumps.length >= res.total;
-  more.textContent = `Show more (${(res.total - res.dumps.length).toLocaleString()} left)`;
+  more.hidden = res.groups.length >= res.total;
+  more.textContent = `Show more (${(res.total - res.groups.length).toLocaleString()} left)`;
 
   const errs = Object.entries(res.errors || {});
   const det = $("#dump-errors");
@@ -539,12 +610,14 @@ async function openDump(id) {
   const problems = d.problems.length
     ? `<div class="notice danger">${d.problems.map(esc).join("<br>")}</div>`
     : "";
+  const label = d.color_name ? `${d.name} · ${d.color_name}` : d.name;
   openSheet(
-    d.name,
+    label,
     `<div class="stack">
-      <div class="row">${swatch(d.color_hex, "lg")}<div class="grow"><strong>${esc(d.name)}</strong>
+      <div class="row">${swatch(d.color_hex, "lg")}<div class="grow"><strong>${esc(label)}</strong>
         <div class="muted small">${esc(i.filament_type)} · ${esc(i.material_id)} · ${esc(i.variant_id)}</div></div></div>
       ${problems}
+      ${!used.length && d.written ? `<div class="notice warn">Already written to a tag (${esc(timeAgo(d.written.time))}). Writing it again gives two tags the same UID.</div>` : ""}
       ${used.length ? `<div class="notice warn">Already on spool(s) ${used.map((u) => "#" + u).join(", ")}. If you write it again, the AMS can't tell those spools apart, and you'll have to confirm which one is loaded.</div>` : ""}
       <dl class="kv">
         <dt>UID</dt><dd class="mono">${esc(d.uid)}</dd>
@@ -562,13 +635,14 @@ async function openDump(id) {
         <a class="btn secondary" href="/api/dumps/${esc(d.id)}/download.bin">.bin</a>
       </div></div>`
   );
-  $("#dump-write").onclick = () => openWrite(d.id, null);
+  $("#dump-write").onclick = () => openWrite(d, null);
 }
 
-async function openWrite(dumpId, spoolId) {
+async function openWrite(dump, spoolId, ctx = null) {
   await ensureSpools();
-  const d = await api(`/api/dumps/${encodeURIComponent(dumpId)}`);
+  const d = typeof dump === "string" ? await api(`/api/dumps/${encodeURIComponent(dump)}`) : dump;
   const usedBy = (d.used_by || []).filter((u) => u !== spoolId);
+  const label = d.color_name ? `${d.name} · ${d.color_name}` : d.name;
   let chosen = spoolId;
 
   const render = () => {
@@ -576,17 +650,21 @@ async function openWrite(dumpId, spoolId) {
     openSheet(
       "Write tag",
       `<div class="stack">
-        <div class="row">${swatch(d.color_hex, "lg")}<div class="grow"><strong>${esc(d.name)}</strong>
-          <div class="muted small mono">UID ${esc(d.uid)}</div></div></div>
+        <div class="row">${swatch(d.color_hex, "lg")}<div class="grow"><strong>${esc(label)}</strong>
+          <div class="muted small mono">UID ${esc(d.uid)}</div></div>
+          ${ctx ? `<button class="btn ghost small" id="w-other" title="Pick the next dump in rotation instead">Use another</button>` : ""}</div>
+        ${ctx && d.group ? `<div class="muted small">Rotating through ${esc(d.group.label)}: ${d.group.unused} unused dump${d.group.unused === 1 ? "" : "s"} left.</div>` : ""}
         <div>
           <div class="section-label">Link to spool</div>
           ${sp ? spoolRow(sp, 'id="w-spool"') : `<button class="item" id="w-spool"><span class="swatch"></span><div class="grow"><div class="title">No spool</div><div class="sub">Tap to choose (optional)</div></div></button>`}
         </div>
+        ${!usedBy.length && d.written ? `<div class="notice warn">This dump was already written to a tag (${esc(timeAgo(d.written.time))}). Every dump of this filament has been used, so a UID will repeat.</div>` : ""}
         ${usedBy.length ? `<div class="notice warn">This dump is already on spool(s) ${usedBy.map((u) => "#" + u).join(", ")}. Both tags will have the same UID, so the AMS can't tell them apart. You'll be asked to confirm which spool is loaded.</div>` : ""}
-        <div class="notice info">Use a blank <strong>Gen2 / CUID</strong> magic tag. Gen1a tags can't be written from a phone.</div>
-        <div class="notice warn">Writing is <strong>permanent</strong>: Bambu's access bits make every sector read-only,
-          so a tag can't be rewritten with a different dump afterwards. If the tag isn't a magic tag, the app stops
-          before anything is written.</div>
+        <div class="notice info">You'll write <strong>two</strong> blank <strong>Gen2 / CUID</strong> tags, one for each side of
+          the spool. ${d.partner_id ? "The second one gets the partner dump: the other tag of the same real Bambu spool." : "The second one gets the same dump (this one has no partner in the library), which works just as well."}
+          Gen1a tags can't be written from a phone.</div>
+        <div class="muted small">Tags written by this app before can be reused: the app unlocks and wipes them first.
+          If a tag isn't a magic tag, the app stops before anything is written.</div>
         ${canWrite() ? `<button class="btn" id="w-go">Write tag</button>` : `<div class="notice danger">${nfc ? "This phone can't write MIFARE Classic tags." : "Open this page in the Android app to write tags."}</div>`}
       </div>`
     );
@@ -596,6 +674,7 @@ async function openWrite(dumpId, spoolId) {
         render();
       });
     if ($("#w-go")) $("#w-go").onclick = () => startWrite(d, chosen);
+    if ($("#w-other")) $("#w-other").onclick = () => writeNextFromGroup(ctx.groupId, chosen, [...ctx.skip, d.uid]);
   };
   render();
 }
@@ -608,7 +687,13 @@ window.nfcEvent = (ev) => {
   if (nfcHandler) nfcHandler(ev);
 };
 
-function overlay({ title, text = "", progress = null, mode = "" }) {
+function overlay({ title, text = "", progress = null, mode = "", next = null }) {
+  const nb = $("#nfc-next");
+  nb.hidden = !next;
+  if (next) {
+    nb.textContent = next.label;
+    nb.onclick = next.onClick;
+  }
   $("#nfc-overlay").hidden = false;
   $("#nfc-title").textContent = title;
   $("#nfc-text").textContent = text;
@@ -624,30 +709,46 @@ function closeOverlay() {
   nfcHandler = null;
 }
 
-function startWrite(dump, spoolId) {
+/** Writes one tag. A spool gets two (one per side), so after side 1 the app offers side 2:
+ *  the partner dump (other tag of the same real spool) when the library has it, else the same dump. */
+function startWrite(dump, spoolId, side = 1) {
   const job = { name: dump.name, uid: dump.uid, blocks: dump.blocks };
-  overlay({ title: "Hold the tag to the phone", text: "Hold a blank Gen2/CUID tag against the back of the phone and keep it still.", progress: 0 });
+  const which = side === 1 ? "first" : "second";
+  overlay({
+    title: side === 1 ? "Hold the tag to the phone" : "Now the tag for the other side",
+    text: `Hold a blank Gen2/CUID tag (the ${which} one) against the back of the phone and keep it still.`,
+    progress: 0,
+  });
   nfcHandler = async (ev) => {
     if (ev.type === "progress") {
-      overlay({ title: "Writing…", text: ev.message || "Don't move the tag", progress: Math.round((ev.step / ev.total) * 100) });
+      overlay({ title: `Writing tag ${side} of 2…`, text: ev.message || "Don't move the tag", progress: Math.round((ev.step / ev.total) * 100) });
     } else if (ev.type === "written") {
-      if (spoolId) {
-        try {
-          await api(`/api/spools/${spoolId}/tag`, { json: { dump_id: dump.id } });
-          state.spools = [];
-        } catch (e) {
-          toast("Written, but linking to the spool failed: " + e.message, true);
-        }
+      try {
+        await api(`/api/dumps/${encodeURIComponent(dump.id)}/written`, { json: { spool_id: spoolId || null } });
+        state.spools = [];
+      } catch (e) {
+        toast("Written, but saving it on the server failed: " + e.message, true);
       }
-      loadDumps();
-      overlay({ title: "Written ✓, now verify", text: "Take the tag away, then hold it to the phone again to check it.", progress: 100 });
+      if (state.tab === "tags") loadDumps();
+      overlay({ title: `Tag ${side} written ✓, now verify`, text: "Take the tag away, then hold it to the phone again to check it.", progress: 100 });
       nfc.verifyTag(JSON.stringify(job));
     } else if (ev.type === "verified") {
-      overlay(
-        ev.ok
-          ? { title: "Tag verified ✓", text: spoolId ? `Linked to spool #${spoolId}. Put it on the spool and load it into the AMS.` : "The tag matches the dump.", mode: "done" }
-          : { title: "Verification failed", text: ev.message || "The tag doesn't match the dump. Try writing again.", mode: "failed" }
-      );
+      if (!ev.ok) {
+        overlay({ title: "Verification failed", text: ev.message || "The tag doesn't match the dump. Try writing again.", mode: "failed" });
+      } else if (side === 1) {
+        overlay({
+          title: "Tag 1 verified ✓",
+          text: "Spools have a tag on each side, so the AMS reads them whichever way round they sit. Write the second tag now?",
+          mode: "done",
+          next: { label: "Write tag 2 (other side)", onClick: () => writeSecondSide(dump, spoolId) },
+        });
+      } else {
+        overlay({
+          title: "Both tags written ✓",
+          text: spoolId ? `Linked to spool #${spoolId}. Stick one tag on each side of the spool and load it into the AMS.` : "Stick one tag on each side of the spool.",
+          mode: "done",
+        });
+      }
     } else if (ev.type === "error") {
       overlay({ title: "Couldn't write the tag", text: ev.message, mode: "failed" });
     } else if (ev.type === "cancelled") {
@@ -655,6 +756,18 @@ function startWrite(dump, spoolId) {
     }
   };
   nfc.writeTag(JSON.stringify(job));
+}
+
+async function writeSecondSide(dump, spoolId) {
+  let second = dump;
+  if (dump.partner_id) {
+    try {
+      second = await api(`/api/dumps/${encodeURIComponent(dump.partner_id)}`);
+    } catch (e) {
+      second = dump; // fall back to the same dump: identical tags work just as well
+    }
+  }
+  startWrite(second, spoolId, 2);
 }
 
 function scanTag(onUid) {
@@ -750,6 +863,7 @@ document.addEventListener("click", (e) => {
   else if (act === "assign") assignSlot(serial, key, Number(id));
   else if (act === "spool") openSpool(Number(id));
   else if (act === "dump") openDump(id).catch((err) => toast(err.message, true));
+  else if (act === "group") openGroup(id);
 });
 
 $(".tabs").addEventListener("click", (e) => {
@@ -817,6 +931,7 @@ if (nfc) {
     state.info = {};
   }
   $("#spoolman-link").href = spoolmanUrl();
+  if (nfc && versionOlder(nfcInfo.version, MIN_APP_VERSION)) toast(`Android app ${nfcInfo.version} is outdated: get the new one on the Tags tab`, true);
   let tab = "ams";
   try {
     tab = localStorage.getItem("tab") || "ams";

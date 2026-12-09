@@ -1,4 +1,4 @@
-config.yaml
+/config.yaml
 data/
 dist/*.apk
 __pycache__/
@@ -9,6 +9,7 @@ __pycache__/
 # Android
 android/.gradle/
 android/.kotlin/
+android/keystore/
 android/.gradle-home/
 android/build/
 android/app/build/

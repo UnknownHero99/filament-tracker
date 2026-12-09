@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from .util import density_for, norm_hex_color, uid_variants
+from .util import density_for, norm_hex_color, norm_uid, uid_variants
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +17,7 @@ EXTRA_FIELDS = [
     ("spool", "tag_uid", "Tag UID"),
     ("spool", "tag_dump", "Tag dump"),
     ("spool", "home_location", "Home location"),
+    ("spool", "tray_uuid", "Bambu tray UUID"),
     ("filament", "bambu_info_idx", "Bambu filament ID"),
 ]
 
@@ -109,6 +110,13 @@ class Spoolman:
                     break
         return out
 
+    def spools_by_tray_uuid(self, tray_uuid: str | None) -> list[dict]:
+        """Both tags of a Bambu spool share this ID (block 9), so it identifies the spool on either side."""
+        tu = norm_uid(tray_uuid)
+        if not tu:
+            return []
+        return [s for s in self.spools() if norm_uid(extra_value(s, "tray_uuid")) == tu]
+
     # Auto-create genuine Bambu spools --------------------------------------
     def _vendor_id(self, name: str) -> int:
         for v in self._req("GET", "/vendor"):
@@ -173,4 +181,5 @@ def spool_summary(s: dict | None) -> dict | None:
         "tag_uid": extra_value(s, "tag_uid"),
         "tag_dump": extra_value(s, "tag_dump"),
         "home_location": extra_value(s, "home_location"),
+        "tray_uuid": extra_value(s, "tray_uuid"),
     }

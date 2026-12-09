@@ -45,6 +45,10 @@ from unknown sources. Alternatively, with USB debugging on:
 adb install -r dist/filament-tracker.apk
 ```
 
+All builds are signed with the key in `android/keystore/` (created on the first build, ignored by
+git), so a new APK installs over the old one as an update. If that folder is lost, the next APK gets
+a new key, and you have to uninstall the old app once before installing it.
+
 On first start the app asks for the server address (`http://<server>:7913`). The ⚙ button in the
 header changes it later.
 
@@ -82,8 +86,14 @@ only). Every print appears on the **History** tab.
    filtered by material. You can also add your own: upload them in the UI or copy them into `dumps/`
    (Proxmark3 `.bin` / `.json` / `.eml`, MCT `.mct`, Flipper `.nfc`). Set `dump_library_url: ""` in
    `config.yaml` to turn the library off.
-2. Open a spool, tap **Write a tag for this spool**, and pick a dump. Dumps with the matching material
-   that aren't used yet are listed first. You can also start from a dump on the Tags tab.
+2. Dumps are grouped by filament variant (material, type and color, e.g. "PLA Matte · Ash Gray, 172
+   dumps"). Open a spool, tap **Write a tag for this spool**, and pick the variant the tag should
+   show. Variants with the spool's material and the closest color are listed first. You can also open
+   a variant on the Tags tab and tap **Write next tag**.
+   - **Rotation:** the app picks the next dump of that variant for you. It prefers dumps that are on
+     no spool and have never been written, then the least recently written one. Every tag you write
+     is remembered in `data/tracker/state.json`, so the next tag gets a different UID. **Use
+     another** skips to the next candidate.
 3. Hold a blank **Gen2 / CUID** tag to the phone, then tap it again to verify. The spool gets the
    tag's UID, so the AMS recognises it from then on.
 
@@ -91,16 +101,71 @@ Things to know:
 
 - **Bambu tags are signed.** You can only clone real dumps, not make tags with your own data. The AMS
   shows whatever material/color the dump contains.
-- **Writing is permanent.** Bambu's sector trailers make every sector read-only, so a written tag
-  can't be rewritten with another dump.
+- **Each spool gets two tags**, one per side, so the AMS reads it whichever way round it sits. The
+  two tags of a real Bambu spool have different UIDs but the same *tray UUID* (block 9). The tracker
+  recognises spools by that ID, so either side works. After the first tag the app offers the
+  second: the partner dump (other tag of the same real spool) when the library has it, otherwise the
+  same dump again. About 2,000 library dumps come as complete pairs, and rotation prefers those.
+- **Tags can be reused.** Bambu's access bits (`87 87 87`) lock the data and keys, but key B may
+  still change the access bits. When you write over a tag this app wrote before, the app fetches
+  its old keys from the server, sets the access bits to `7F 07 88` (keys writable with key B),
+  resets the sector to factory keys, and writes the new dump. Keys are only served for tags this
+  app wrote, so a genuine Bambu tag is never unlocked by accident. If block 0 then refuses the new
+  UID, sector 0 is locked again as it was.
 - **Gen1a tags can't be written from Android.** They need special unlock commands. Use a Proxmark or
   Flipper for those, or download the `.bin`.
-- **Use one dump per spool when you can.** Two spools with the same dump have the same UID, and the
-  AMS can't tell them apart. The app still works but has to ask you which spool is loaded.
+- **Use one dump per spool when you can.** Two spools with the same dump (or with the two halves
+  of one pair) look identical to the AMS, so the app would have to ask which spool is loaded.
+  Rotation takes care of this.
 - The writer writes block 0 (UID) first. A tag that isn't magic fails at that step, before anything
   is written, and an interrupted write resumes when you tap again.
 
 Without the app you can still download any dump as `.mct` / `.bin` for MIFARE Classic Tool.
+
+## Builds (GitHub Actions)
+
+Every push to `main` runs [`.github/workflows/build.yml`](.github/workflows/build.yml):
+
+1. **test**: unit tests plus the integration test against a real Spoolman (service container).
+2. **apk**: builds the Android app. The version code is the run number, so each build installs as an
+   update.
+3. **image**: builds the server image with that APK inside and pushes it to
+   `ghcr.io/unknownhero99/filament-tracker` (`latest`, `sha-…`, and `X.Y.Z` for `vX.Y.Z` tags).
+4. **release** (tags `v*` only): a GitHub release with the APK attached.
+
+The APK must always be signed with the same key, or it won't install over the app on your phone.
+Add the key once as a repository secret named **`ANDROID_KEYSTORE_B64`** (Settings → Secrets and
+variables → Actions), containing the base64 of `android/keystore/debug.keystore`:
+
+```bash
+base64 -w0 android/keystore/debug.keystore
+```
+
+Without the secret, CI still builds, but with a throwaway key and a warning.
+
+## Deploying to TrueNAS (Arcane + BunkerWeb)
+
+`deploy/` has everything for a server where Arcane manages compose projects and BunkerWeb is the
+reverse proxy. The app comes from the published image; nothing is built on the server.
+
+| File | Goes to |
+|---|---|
+| `compose.yaml` | Arcane project `/mnt/Apps/arcane/projects/filament-tracker` |
+| `config.yaml` | `/mnt/Apps/filament-tracker/config.yaml` (Spoolman over the LAN, printer to fill in) |
+| `bunkerweb-site.env` | the `filament.bajta.net` site, modelled on `spoolman.bajta.net` |
+| `install.sh` | creates the folders, copies config and the project (never overwrites config or data) |
+
+1. In TrueNAS create the dataset **Apps/filament-tracker**, writable by the user that owns the Arcane
+   projects.
+2. Copy `deploy/` to the server and, as that user, run `./install.sh`.
+3. Fill in the printer in `/mnt/Apps/filament-tracker/config.yaml`.
+4. In Arcane, **Deploy** the `filament-tracker` project. To update later, redeploy it; that pulls
+   `latest`.
+5. Add `filament.bajta.net` to BunkerWeb's sites and regenerate.
+6. On the phone, set the app's server (⚙) to `https://filament.bajta.net`. The phone gets app
+   updates from `https://filament.bajta.net/app.apk`.
+
+Only run one tracker per printer. Two trackers would both book every print's usage on Spoolman.
 
 ## Configuration
 

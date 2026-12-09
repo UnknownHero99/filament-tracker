@@ -123,9 +123,13 @@ class Tracker:
     def _resolve(self, p: PrinterConfig, slot: dict, sig: str) -> dict:
         entry = {"sig": sig, "spool_id": None, "status": "pending", "candidates": [], "reason": ""}
         elsewhere = self._loaded_spools(exclude=(p.serial, slot["key"]))
-        uid = slot.get("tag_uid")
-        if uid:
-            matches = self.sm.spools_by_uid(uid)
+        uid, tu = slot.get("tag_uid"), slot.get("tray_uuid")
+        if uid or tu:
+            # Both tags of a spool share the tray UUID, so it recognises the spool whichever side faces
+            # the AMS reader. The UID is the fallback (tags linked before the tray UUID was known).
+            matches = self.sm.spools_by_tray_uuid(tu) if tu else []
+            if not matches and uid:
+                matches = self.sm.spools_by_uid(uid)
             if len(matches) == 1:
                 entry.update(spool_id=matches[0]["id"], status="auto")
             elif len(matches) > 1:
@@ -138,7 +142,7 @@ class Tracker:
                 else:
                     entry["reason"] = f"{len(ids)} spools share this tag - which one is it?"
             else:
-                dumps = self.dumps.by_uid(uid)
+                dumps = self.dumps.by_uid(uid) or self.dumps.by_tray_uuid(tu)
                 if dumps:
                     entry["reason"] = f"Copied tag ({dumps[0].name}) not linked to a spool yet - which spool is it?"
                     entry["candidates"] = self._candidates(slot, elsewhere)
@@ -170,7 +174,7 @@ class Tracker:
             remaining_weight=remaining,
             location=self.slot_location(p, slot["label"]),
             comment="Added automatically from the AMS",
-            extra={"tag_uid": slot.get("tag_uid")},
+            extra={"tag_uid": slot.get("tag_uid"), "tray_uuid": slot.get("tray_uuid")},
         )
 
     def _sync_slots(self, p: PrinterConfig, slots: list[dict]) -> None:
@@ -224,10 +228,15 @@ class Tracker:
                 self._unload(p, slot["label"], entry["spool_id"])
             entry.update(spool_id=spool_id, status="manual", candidates=[], reason="")
             self._load(p, slot["label"], spool_id)
-            if link_tag and slot.get("tag_uid"):
+            if link_tag and (slot.get("tag_uid") or slot.get("tray_uuid")):
                 spool = self.sm.get_spool(spool_id)
-                if not extra_value(spool, "tag_uid"):
-                    self.sm.set_extra(spool_id, tag_uid=slot["tag_uid"])
+                link = {}
+                if slot.get("tag_uid") and not extra_value(spool, "tag_uid"):
+                    link["tag_uid"] = slot["tag_uid"]
+                if slot.get("tray_uuid") and not extra_value(spool, "tray_uuid"):
+                    link["tray_uuid"] = slot["tray_uuid"]
+                if link:
+                    self.sm.set_extra(spool_id, **link)
             # A job running on this slot should book usage on the chosen spool.
             job = self.store.job(serial)
             if job and key in job["slots"]:

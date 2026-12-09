@@ -38,6 +38,8 @@ class LibrarySync:
         self.error: str | None = None
         self.last_check: float | None = None
         self._lock = threading.Lock()
+        self._commit: dict | None = None
+        self._commit_stale = True
 
     @property
     def enabled(self) -> bool:
@@ -47,14 +49,21 @@ class LibrarySync:
     def present(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
 
+    def _read_commit(self) -> dict | None:
+        if not self.present:
+            return None
+        try:
+            sha, date, subject = _git("log", "-1", "--format=%h%x00%cI%x00%s", cwd=self.path).split("\0")
+            return {"sha": sha, "date": date, "subject": subject}
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+
     def status(self) -> dict:
-        commit = None
-        if self.present:
-            try:
-                sha, date, subject = _git("log", "-1", "--format=%h%x00%cI%x00%s", cwd=self.path).split("\0")
-                commit = {"sha": sha, "date": date, "subject": subject}
-            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
-                pass
+        # git is only asked once and after each update, not on every request.
+        if self._commit is None or self._commit_stale:
+            self._commit = self._read_commit()
+            self._commit_stale = False
+        commit = self._commit
         return {
             "enabled": self.enabled,
             "url": self.url,
@@ -93,6 +102,7 @@ class LibrarySync:
                 shutil.rmtree(self.path, ignore_errors=True)
                 os.replace(tmp, self.path)
             self.last_check = time.time()
+            self._commit_stale = True
             log.info("Dump library is up to date")
             self.on_change()
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:

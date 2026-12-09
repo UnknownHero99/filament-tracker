@@ -518,6 +518,7 @@ function groupPicker(title, intro, prefs, onPick) {
     const params = new URLSearchParams({ q: $("#dp-search").value.trim(), limit: "40" });
     if (prefs.material) params.set("prefer_material", prefs.material);
     if (prefs.color) params.set("color", prefs.color);
+    if (prefs.name) params.set("prefer_name", prefs.name);
     let res;
     try {
       res = await api(`/api/groups?${params}`);
@@ -549,27 +550,97 @@ function chooseGroupForSpool(spool) {
   );
 }
 
-function newSpool() {
-  groupPicker(
+/** New spool, step 1: the filament, from Spoolman (filter by vendor, search). */
+async function newSpool() {
+  let fils;
+  try {
+    fils = await api("/api/filaments");
+  } catch (e) {
+    return toast(e.message, true);
+  }
+  const vendorOf = (f) => f.vendor || "No vendor";
+  const counts = {};
+  fils.forEach((f) => (counts[vendorOf(f)] = (counts[vendorOf(f)] || 0) + 1));
+  const vendors = Object.keys(counts).sort((a, b) => a.localeCompare(b));
+  let vendor = "";
+  try {
+    vendor = localStorage.getItem("ns-vendor") || "";
+  } catch (e) {}
+  if (!counts[vendor]) vendor = "";
+  openSheet(
     "New spool",
-    `<p class="muted small" style="margin-top:0">Pick the filament. It's added to Spoolman, then you write its two tags,
-       and the printer tracks it from there.</p>`,
-    {},
-    (groupId) => newSpoolForm(groupId).catch((e) => toast(e.message, true))
+    `<p class="muted small" style="margin-top:0">Pick the filament from Spoolman. Next you choose which Bambu tag
+       to write for it, so the AMS recognises the spool.</p>
+     <select id="nf-vendor" style="margin-bottom:8px">
+       <option value="">All vendors (${fils.length})</option>
+       ${vendors.map((v) => `<option value="${esc(v)}"${v === vendor ? " selected" : ""}>${esc(v)} (${counts[v]})</option>`).join("")}
+     </select>
+     <input type="search" id="nf-search" placeholder="Search, e.g. matte black" style="margin-bottom:8px">
+     <div id="nf-count" class="muted small" style="margin:0 2px 8px"></div>
+     <div id="nf-list" class="list"></div>
+     <div class="muted small" style="margin-top:14px">Not in Spoolman?
+       <button class="btn ghost small" id="nf-bambu">Start from a Bambu tag</button> or
+       <a href="${esc(spoolmanUrl("/filament/create"))}" target="_blank" rel="noopener">add it in Spoolman ↗</a></div>`
   );
+  const LIMIT = 150;
+  const render = () => {
+    const words = $("#nf-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const list = fils.filter((f) => {
+      if (vendor && vendorOf(f) !== vendor) return false;
+      const hay = [f.vendor, f.name, f.material, f.id].join(" ").toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+    list.sort((a, b) => vendorOf(a).localeCompare(vendorOf(b)) || (a.name || "").localeCompare(b.name || ""));
+    $("#nf-count").textContent = list.length > LIMIT ? `${list.length} filaments, showing ${LIMIT}: search to narrow down` : `${list.length} filament${list.length === 1 ? "" : "s"}`;
+    $("#nf-list").innerHTML =
+      list
+        .slice(0, LIMIT)
+        .map(
+          (f) => `<button class="item" data-fil="${f.id}">${swatch(f.color_hex)}
+            <div class="grow"><div class="title">${esc(f.name || f.material || "Filament")}</div>
+            <div class="sub">${esc([f.vendor, f.material, f.weight ? grams(f.weight) : null].filter(Boolean).join(" · "))}</div></div></button>`
+        )
+        .join("") || `<div class="empty-state">No filaments found</div>`;
+  };
+  $("#nf-vendor").onchange = () => {
+    vendor = $("#nf-vendor").value;
+    try {
+      localStorage.setItem("ns-vendor", vendor);
+    } catch (e) {}
+    render();
+  };
+  $("#nf-search").oninput = render;
+  $("#nf-list").onclick = (e) => {
+    const b = e.target.closest("[data-fil]");
+    if (b) newSpoolForm({ filament: fils.find((f) => f.id === Number(b.dataset.fil)) }).catch((err) => toast(err.message, true));
+  };
+  $("#nf-bambu").onclick = () =>
+    groupPicker(
+      "New spool from a Bambu tag",
+      `<p class="muted small" style="margin-top:0">Pick the tag variant. The spool is added to Spoolman as that Bambu Lab filament.</p>`,
+      {},
+      (groupId) => newSpoolForm({ groupId }).catch((err) => toast(err.message, true))
+    );
+  render();
 }
 
-async function newSpoolForm(groupId) {
-  const [g, fils] = await Promise.all([api(`/api/groups/${encodeURIComponent(groupId)}?limit=1`), api("/api/filaments")]);
-  const full = (g.items[0] && g.items[0].weight_g) || 1000;
-  const mat = (g.material || "").toUpperCase();
-  const others = fils
-    .filter((f) => !(f.bambu_info_idx && f.bambu_info_idx === g.material_id && f.color_hex === g.color_hex))
-    .sort(
-      (a, b) =>
-        ((a.material || "").toUpperCase() === mat ? 0 : 1) - ((b.material || "").toUpperCase() === mat ? 0 : 1) ||
-        colorDistance(a.color_hex, g.color_hex) - colorDistance(b.color_hex, g.color_hex)
-    );
+/** New spool, step 2: which Bambu tag to write (suggested from the filament), size and how full. */
+async function newSpoolForm({ filament = null, groupId = null, suggestions = null }) {
+  if (filament && !suggestions) {
+    suggestions = (await api(`/api/filaments/${filament.id}/tags?limit=4`)).groups;
+  }
+  let group = null;
+  if (groupId) {
+    group = (suggestions || []).find((g) => g.id === groupId);
+    if (!group) {
+      group = await api(`/api/groups/${encodeURIComponent(groupId)}?limit=1`);
+      if (suggestions) suggestions = [group, ...suggestions]; // keep a tag picked via "Other tag…" in the list
+    }
+  } else if (suggestions && suggestions.length) {
+    group = suggestions[0];
+  }
+  const tagWeight = group && group.items && group.items[0] ? group.items[0].weight_g : null;
+  const full = (filament && filament.weight) || tagWeight || 1000;
   const fracs = [
     [100, "Full"],
     [75, "¾"],
@@ -577,22 +648,24 @@ async function newSpoolForm(groupId) {
     [25, "¼"],
   ];
   let pct = 100;
+  const head = filament
+    ? `<div class="row">${swatch(filament.color_hex, "lg")}<div class="grow"><strong>${esc(filament.name || filament.material)}</strong>
+         <div class="muted small">${esc([filament.vendor, filament.material].filter(Boolean).join(" · "))}</div></div>
+         <button class="btn ghost small" id="ns-back">Change</button></div>`
+    : `<div class="row">${swatch(group.color_hex, "lg")}<div class="grow"><strong>Bambu Lab ${esc(group.label)}</strong>
+         <div class="muted small">Added to Spoolman as this Bambu filament (created if missing)</div></div>
+         <button class="btn ghost small" id="ns-back">Change</button></div>`;
   openSheet(
     "New spool",
     `<div class="stack">
-      <div class="row">${swatch(g.color_hex, "lg")}<div class="grow"><strong>${esc(g.label)}</strong>
-        <div class="muted small">Tags: ${g.unused} unused dump${g.unused === 1 ? "" : "s"} of this filament</div></div>
-        <button class="btn ghost small" id="ns-back">Change</button></div>
-      <label class="field">Filament in Spoolman
-        <select id="ns-filament">
-          <option value="">Bambu Lab ${esc(g.label)} (created if missing)</option>
-          ${others.length ? `<optgroup label="Other filament (e.g. a different brand with this tag)">${others
-            .map((f) => `<option value="${f.id}">${esc([f.vendor, f.name, f.material].filter(Boolean).join(" · "))}</option>`)
-            .join("")}</optgroup>` : ""}
-        </select></label>
+      ${head}
+      <div><div class="section-label" style="margin-top:4px">Bambu tag to write ${filament ? "(suggested)" : ""}</div>
+        <div class="muted small" style="margin-bottom:6px">The AMS shows the material and color stored on the tag.</div>
+        <div id="ns-tags" class="list"></div></div>
       <div class="form-grid">
         <label>Full spool (g)<input id="ns-initial" type="number" inputmode="decimal" min="1" value="${full}"></label>
-        <label>Empty spool (g)<input id="ns-empty" type="number" inputmode="decimal" min="0" placeholder="optional"></label>
+        <label>Empty spool (g)<input id="ns-empty" type="number" inputmode="decimal" min="0"
+          value="${(filament && filament.spool_weight) || ""}" placeholder="optional"></label>
       </div>
       <div><div class="section-label" style="margin-top:4px">How full is it?</div>
         <div class="chips" id="ns-pct" style="margin:0">${fracs
@@ -600,15 +673,44 @@ async function newSpoolForm(groupId) {
           .join("")}</div>
         <input id="ns-grams" type="number" inputmode="decimal" min="0" placeholder="…or grams left" style="margin-top:8px"></div>
       <label class="field">Location<input id="ns-location" type="text" placeholder="optional, e.g. Shelf 2"></label>
-      <button class="btn" id="ns-go">${canWrite() ? "Add to Spoolman & write tags" : "Add to Spoolman"}</button>
-      ${canWrite() ? "" : `<div class="muted small">Write the tags later from the Android app: open the spool → Write a tag.</div>`}
+      <button class="btn" id="ns-go"></button>
+      <div id="ns-hint" class="muted small"></div>
     </div>`
   );
-  const fsel = $("#ns-filament");
-  fsel.onchange = () => {
-    const f = fils.find((x) => String(x.id) === fsel.value);
-    if (f && f.weight) $("#ns-initial").value = f.weight;
-    if (f && f.spool_weight && !$("#ns-empty").value) $("#ns-empty").value = f.spool_weight;
+
+  const renderTags = () => {
+    let rows;
+    if (filament) {
+      const list = suggestions || [];
+      rows =
+        list.map((g) => groupRow(g, `data-tag="${esc(g.id)}"`, group && g.id === group.id)).join("") +
+        `<button class="item" id="ns-other"><span class="swatch"></span><div class="grow"><div class="title">Other tag…</div>
+           <div class="sub">Search all Bambu tag variants</div></div></button>
+         <button class="item${group ? "" : " selected"}" data-tag=""><span class="swatch"></span><div class="grow">
+           <div class="title">No tag</div><div class="sub">Just add the spool; write a tag later</div></div></button>`;
+    } else {
+      rows = groupRow(group, `data-tag="${esc(group.id)}"`, true);
+    }
+    $("#ns-tags").innerHTML = rows;
+    $("#ns-go").textContent = group && canWrite() ? "Add to Spoolman & write tags" : "Add to Spoolman";
+    $("#ns-hint").textContent =
+      group && !canWrite() ? "Write the tags later from the Android app: open the spool → Write a tag." : "";
+    if ($("#ns-other"))
+      $("#ns-other").onclick = () =>
+        groupPicker(
+          "Which tag should it get?",
+          `<p class="muted small" style="margin-top:0">Pick the Bambu variant closest to
+             <strong>${esc(filament.name || filament.material)}</strong>.</p>`,
+          { material: filament.material, color: filament.color_hex, name: filament.name },
+          (gid) => newSpoolForm({ filament, groupId: gid, suggestions }).catch((e) => toast(e.message, true))
+        );
+  };
+  renderTags();
+  $("#ns-tags").onclick = (e) => {
+    const b = e.target.closest("[data-tag]");
+    if (!b || !filament) return;
+    group = b.dataset.tag ? (suggestions || []).find((g) => g.id === b.dataset.tag) : null;
+    renderTags();
   };
   $("#ns-back").onclick = newSpool;
   $("#ns-pct").onclick = (e) => {
@@ -626,8 +728,8 @@ async function newSpoolForm(groupId) {
       return isNaN(v) ? null : v;
     };
     const body = {
-      group_id: g.id,
-      filament_id: fsel.value ? Number(fsel.value) : null,
+      group_id: group ? group.id : null,
+      filament_id: filament ? filament.id : null,
       initial_weight: num("#ns-initial"),
       spool_weight: num("#ns-empty"),
       location: $("#ns-location").value.trim() || null,
@@ -640,7 +742,7 @@ async function newSpoolForm(groupId) {
       toast(`Spool #${res.spool.id} added to Spoolman`);
       state.spools = await api("/api/spools");
       if (state.tab === "spools") renderSpools();
-      if (canWrite()) writeNextFromGroup(res.group_id, res.spool.id);
+      if (res.group_id && canWrite()) writeNextFromGroup(res.group_id, res.spool.id);
       else openSpool(res.spool.id);
     } catch (e) {
       $("#ns-go").disabled = false;
@@ -678,11 +780,11 @@ async function loadDumps() {
   loadLibrary();
 }
 
-function groupRow(g, attrs = "") {
+function groupRow(g, attrs = "", selected = false) {
   const free = g.unused > 0
     ? `<span class="pill ok">${g.unused} unused</span>`
     : `<span class="pill warn" title="Every dump is on a spool or was written before">all used</span>`;
-  return `<button class="item" ${attrs}>${swatch(g.color_hex)}
+  return `<button class="item${selected ? " selected" : ""}" ${attrs}>${swatch(g.color_hex)}
     <div class="grow"><div class="title">${esc(g.label)}</div>
     <div class="sub">${esc([g.material, g.material_id, `${g.dumps} dump${g.dumps === 1 ? "" : "s"}`].filter(Boolean).join(" · "))}</div></div>
     <div class="side">${free}${g.on_spools ? `<span class="muted small">${g.on_spools} on spools</span>` : ""}</div></button>`;

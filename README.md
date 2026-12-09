@@ -79,10 +79,15 @@ scaled by their progress %. If the download fails, it falls back to the AMS *rem
 only). Every print appears on the **History** tab.
 
 ### Adding spools
-**Spools → + New spool**: pick the filament from the tag library and set how big and how full the spool is.
-By default it's added as the Bambu Lab filament of that variant. For another brand that uses a Bambu tag, pick
-its Spoolman filament instead. In the Android app you then write its two tags right away. From then on, the
-printer recognises the spool by its tags and usage is tracked automatically.
+**Spools → + New spool**:
+1. Pick the filament from Spoolman. You can filter by vendor (the choice is remembered) and search.
+2. The app suggests the closest Bambu tag variant to write. It matches by material, by finish words in the
+   name (matte, silk, wood, CF, high speed…) and by colour, using both the colour words in the name and the hex.
+   Take the suggestion, search all tags with **Other tag…**, or pick **No tag**.
+3. Set the size, how full it is and the location. In the Android app, both tags are then written right away.
+
+After that, the printer recognises the spool by its tags and usage is tracked automatically. If a filament isn't
+in Spoolman yet, use **Start from a Bambu tag**: the spool is added as that Bambu Lab filament.
 
 **AMS → Sync from AMS** sets loaded spools' remaining weight from the AMS's remaining % estimate. It's a
 rough guess, but useful for spools that were already partly used. You see before → after and tick which to apply.

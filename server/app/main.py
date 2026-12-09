@@ -217,8 +217,17 @@ def filaments():
     return [filament_summary(f) for f in spoolman.filaments()]
 
 
+@app.get("/api/filaments/{filament_id}/tags")
+def suggest_tags(filament_id: int, limit: int = 5):
+    """Bambu tag variants that best match a Spoolman filament (for writing its tags)."""
+    f = filament_summary(spoolman._req("GET", f"/filament/{filament_id}"))
+    used, written = _used_index(), _written_index()
+    groups = dumps.suggest_groups(f["material"], f["name"], f["color_hex"], used, written, max(1, min(limit, 20)))
+    return {"filament": f, "groups": [g.summary(used, written) for g in groups]}
+
+
 class NewSpoolBody(BaseModel):
-    group_id: str  # tag library variant the tags will be written from
+    group_id: str | None = None  # tag library variant the tags will be written from (optional)
     filament_id: int | None = None  # existing Spoolman filament; default: the Bambu filament of the variant
     initial_weight: float | None = None  # filament on a full spool (g)
     percent: float | None = None  # how full it is now; default 100
@@ -229,11 +238,13 @@ class NewSpoolBody(BaseModel):
 
 @app.post("/api/spools/new")
 def new_spool(body: NewSpoolBody):
-    """Adds a spool to Spoolman for a tag-library variant; the UI then writes its tags."""
-    g = _group_or_404(body.group_id)
-    if not g.writable:
+    """Adds a spool to Spoolman (a Spoolman filament and/or a tag-library variant); the UI then writes its tags."""
+    if not body.group_id and not body.filament_id:
+        raise HTTPException(400, "Pick a filament or a tag")
+    g = _group_or_404(body.group_id) if body.group_id else None
+    if g and not g.writable:
         raise HTTPException(400, "None of this filament's dumps can be written")
-    info = g.writable[0].info
+    info = g.writable[0].info if g else {}
     initial = body.initial_weight or info.get("spool_weight_g") or 1000
     if body.filament_id:
         filament_id = body.filament_id
@@ -257,8 +268,8 @@ def new_spool(body: NewSpoolBody):
         location=body.location or None,
         comment="Added in Filament Tracker",
     )
-    log.info("New spool #%s (%s)", spool["id"], g.label)
-    return {"spool": spool_summary(spoolman.get_spool(spool["id"])), "group_id": g.id}
+    log.info("New spool #%s (%s)", spool["id"], g.label if g else f"filament {filament_id}")
+    return {"spool": spool_summary(spoolman.get_spool(spool["id"])), "group_id": g.id if g else None}
 
 
 class SyncBody(BaseModel):
@@ -401,13 +412,14 @@ def list_groups(
     material: str = "",
     color: str | None = None,
     prefer_material: str | None = None,
+    prefer_name: str | None = None,
     offset: int = 0,
     limit: int = 100,
 ):
     used, written = _used_index(), _written_index()
     total, page = dumps.query_groups(
         q=q, material=material, color=color, prefer_material=prefer_material, used=used, written=written,
-        offset=max(0, offset), limit=max(1, min(limit, 500)),
+        offset=max(0, offset), limit=max(1, min(limit, 500)), prefer_name=prefer_name,
     )
     errors = dumps.errors
     return {

@@ -331,6 +331,110 @@ class DumpGroup:
         }
 
 
+# Finish keywords in a filament's name -> words in a Bambu type name that mean the same.
+FINISHES = {
+    "matte": ("matte",),
+    "silk": ("silk",),
+    "wood": ("wood",),
+    "marble": ("marble",),
+    "glitter": ("sparkle", "galaxy"),
+    "sparkle": ("sparkle", "galaxy"),
+    "galaxy": ("galaxy", "sparkle"),
+    "metal": ("metal",),
+    "metallic": ("metal",),
+    "translucent": ("translucent",),
+    "transparent": ("translucent",),
+    "glow": ("glow",),
+    "luminescent": ("glow",),
+    "cf": ("cf",),
+    "carbon": ("cf",),
+    "gf": ("gf",),
+    "glass": ("gf",),
+    "high speed": ("hf",),
+    "hs": ("hf",),
+    "hf": ("hf",),
+    "tough": ("tough",),
+    "aero": ("aero",),
+}
+SPECIAL_TYPES = {"matte", "silk", "wood", "marble", "sparkle", "galaxy", "metal", "translucent", "glow", "cf", "gf",
+                 "aero", "gradient", "multi-color", "palette", "tough", "lite"}
+# Materials the library doesn't have -> the closest one it does.
+MATERIAL_ALIASES = {"PCTG": "PETG", "PET": "PETG", "PA12": "PA", "PA6": "PA", "NYLON": "PA", "PC/ABS": "PC",
+                    "HIPS": "ABS", "PLA+": "PLA", "PETG+": "PETG", "ABS+": "ABS", "ASA+": "ASA"}
+
+
+# Color families: a word in the filament's name -> words in Bambu color names of that family.
+COLOR_WORDS = {
+    "black": ("black", "charcoal", "onyx", "obsidian"),
+    "white": ("white", "ivory", "bone"),
+    "ivory": ("ivory", "beige", "bone", "white"),
+    "grey": ("gray", "grey", "silver", "ash", "charcoal"),
+    "gray": ("gray", "grey", "silver", "ash", "charcoal"),
+    "anthracite": ("charcoal", "gray", "grey", "titan"),
+    "silver": ("silver", "gray", "grey"),
+    "red": ("red", "scarlet", "crimson", "maroon"),
+    "blue": ("blue", "navy", "cobalt", "azure", "cyan", "ice"),
+    "green": ("green", "jade", "mint", "olive", "lime"),
+    "lime": ("lime", "green"),
+    "olive": ("olive", "green"),
+    "yellow": ("yellow", "lemon", "gold"),
+    "orange": ("orange", "pumpkin", "mandarin"),
+    "purple": ("purple", "violet", "lilac", "lavender", "indigo"),
+    "pink": ("pink", "magenta", "rose", "sakura"),
+    "magenta": ("magenta", "pink"),
+    "brown": ("brown", "chocolate", "cocoa", "latte", "caramel"),
+    "beige": ("beige", "latte", "desert", "tan", "sand", "bone", "ivory"),
+    "gold": ("gold",),
+    "bronze": ("bronze", "copper"),
+    "copper": ("copper", "bronze"),
+    "transparent": ("clear", "transparent", "translucent"),
+    "natural": ("natural", "white", "clear"),
+}
+
+
+def _base_material(m: str | None) -> str:
+    m = (m or "").upper().strip()
+    m = MATERIAL_ALIASES.get(m, m)
+    return MATERIAL_ALIASES.get(re.split(r"[-/ ]", m)[0], re.split(r"[-/ ]", m)[0])
+
+
+def suggestion_cost(g: DumpGroup, material: str | None, name: str | None, color: str | None,
+                    used: dict[str, list[int]], written: dict[str, dict]) -> float:
+    want_mat = (material or "").upper().strip()
+    have_mat = (g.material or "").upper()
+    if have_mat == want_mat or have_mat == MATERIAL_ALIASES.get(want_mat):
+        cost = 0.0
+    elif _base_material(have_mat) == _base_material(want_mat):
+        cost = 150.0
+    else:
+        cost = 500.0
+    text = f" {(name or '').lower()} {(material or '').lower()} "
+    wanted: set[str] = set()
+    for kw, words in FINISHES.items():
+        if re.search(rf"[\s\-/+]{re.escape(kw)}[\s\-/+]", text):
+            wanted.update(words)
+    type_words = set(re.split(r"[\s\-+]+", (g.type_name or "").lower()))
+    have_special = type_words & SPECIAL_TYPES
+    if wanted:
+        cost += 0 if wanted & type_words else 60
+        cost += 30 * len(have_special - wanted)
+    else:
+        cost += 40 * len(have_special)
+    cost += color_distance(g.color_hex, color) if color else 0
+    words = set(re.findall(r"[a-z]+", (name or "").lower()))
+    families = [COLOR_WORDS[w] for w in words if w in COLOR_WORDS]
+    if families:
+        cname = (g.color_name or "").lower()
+        cost += -80 if any(any(f in cname for f in fam) for fam in families) else 20
+    if "support" in (g.type_name or "").lower() and "support" not in text:
+        cost += 300
+    if (g.writable[0].info.get("diameter_mm") or 1.75) > 2:  # 2.85 mm filament
+        cost += 400
+    if g.counts(used, written)["unused"] == 0:
+        cost += 25
+    return cost
+
+
 def group_key(e: DumpEntry) -> tuple[str, str, str]:
     color = e.color_name or (e.info["color_hex"] or "")
     return (e.info["filament_type"] or "", e.name, color)
@@ -608,6 +712,7 @@ class DumpLibrary:
         written: dict[str, dict] | None = None,
         offset: int = 0,
         limit: int = 100,
+        prefer_name: str | None = None,
     ) -> tuple[int, list[DumpGroup]]:
         """Filter + page the filament variants. With `color`/`prefer_material` the best variants for a
         spool come first: same material, still has unused dumps, closest color."""
@@ -617,7 +722,9 @@ class DumpLibrary:
         with self._lock:
             groups = list(self._group_list)
         res = [g for g in groups if (not material or g.material == material) and g.matches(tokens)]
-        if color or prefer_material:
+        if prefer_name:  # rank like suggest_groups (material, finish, color words)
+            res.sort(key=lambda g: suggestion_cost(g, prefer_material, prefer_name, color, used, written))
+        elif color or prefer_material:
             pm = (prefer_material or "").upper()
             res.sort(key=lambda g: (
                 bool(pm) and g.material.upper() != pm,
@@ -625,6 +732,23 @@ class DumpLibrary:
                 color_distance(g.color_hex, color) if color else 0,
             ))
         return len(res), res[offset : offset + limit]
+
+    def suggest_groups(
+        self,
+        material: str | None,
+        name: str | None,
+        color: str | None,
+        used: dict[str, list[int]] | None = None,
+        written: dict[str, dict] | None = None,
+        limit: int = 5,
+    ) -> list[DumpGroup]:
+        """Tag variants that best fit a (non-Bambu) filament: same material, same finish, closest color."""
+        self.scan()
+        with self._lock:
+            groups = [g for g in self._group_list if g.writable]
+        used, written = used or {}, written or {}
+        scored = sorted(groups, key=lambda g: suggestion_cost(g, material, name, color, used, written))
+        return scored[:limit]
 
     def group_count(self) -> int:
         self.scan()

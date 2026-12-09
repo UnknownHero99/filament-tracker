@@ -244,3 +244,24 @@ def test_env_printer_and_written_import(tmp_path, monkeypatch):
     old = st.written()["AAAA0001"]["time"]
     n = st.import_written({"AAAA0001": {"time": old - 10, "dump_id": "stale"}, "BBBB0002": {"time": 5, "dump_id": "d2"}})
     assert n == 1 and st.written()["AAAA0001"]["dump_id"] == "d1" and st.written()["BBBB0002"]["dump_id"] == "d2"
+
+
+def test_suggest_tags_for_other_brand_filament(tmp_path):
+    lib = _library(tmp_path, [
+        ("PLA", "PLA Basic", "Black", "10000001", "000000FF"),
+        ("PLA", "PLA Basic", "Jade White", "10000002", "FFFFFFFF"),
+        ("PLA", "PLA Matte", "Charcoal", "10000003", "000000FF"),
+        ("PLA", "PLA Matte", "Dark Chocolate", "10000004", "4D3324FF"),
+        ("PLA", "PLA Silk", "Gold", "10000005", "F4A925FF"),
+        ("PLA", "PLA Wood", "Classic Birch", "10000006", "918669FF"),
+        ("PETG", "PETG HF", "Blue", "10000007", "0A2CA5FF"),
+    ])
+    best = lambda mat, name, color: lib.suggest_groups(mat, name, color, limit=1)[0].label  # noqa: E731
+    # Color word in the name beats an off swatch color; finish (matte) is matched.
+    assert best("PLA", "PLA Matte Black", "43443F") == "PLA Matte · Charcoal"
+    assert best("PLA", "PLA Black", "43443F") == "PLA Basic · Black"
+    assert best("PLA", "PLA White", "EEE8E1") == "PLA Basic · Jade White"
+    assert best("PLA", "PLA Silk Pure gold", "A8791A") == "PLA Silk · Gold"
+    assert best("PLA+WOOD", "Classic Birch", "918669") == "PLA Wood · Classic Birch"
+    # Materials the library lacks fall back to the closest one.
+    assert best("PCTG", "PCTG Blue", "1F4E9A") == "PETG HF · Blue"

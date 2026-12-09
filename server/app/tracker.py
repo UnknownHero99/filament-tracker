@@ -109,7 +109,9 @@ class Tracker:
             spool = self.sm.get_spool(spool_id)
         except httpx.HTTPStatusError:
             return  # deleted in Spoolman
-        if spool.get("location") == self.slot_location(p, label):
+        loc = spool.get("location") or ""
+        # Also under an earlier name of this printer ("P1S A2" after renaming it to X2D).
+        if loc == self.slot_location(p, label) or (loc.endswith(" " + label) and self.is_slot_location(loc)):
             self.sm.patch_spool(spool_id, {"location": extra_value(spool, "home_location") or None})
 
     # Slot syncing -----------------------------------------------------------
@@ -211,7 +213,8 @@ class Tracker:
             slots = extract_slots(state)
             if self.sm.ready:
                 self._sync_slots(p, slots)
-                if p.serial not in self._locations_checked:
+                # Once AMS data has arrived (the first reports after connecting can be partial).
+                if p.serial not in self._locations_checked and any(s["present"] for s in slots):
                     self._locations_checked.add(p.serial)
                     self._refresh_locations(p, slots)
             self._track_job(p, state, slots)
@@ -239,6 +242,18 @@ class Tracker:
                     self._load(p, slot["label"], spool_id)
             except httpx.HTTPError as e:
                 log.warning("Could not update the location of spool #%s: %s", spool_id, e)
+        # Spools still showing a slot location (e.g. under an old printer name) but no longer loaded:
+        # send them home.
+        loaded = self._loaded_spools()
+        try:
+            for spool in self.sm.spools(force=True):
+                loc = spool.get("location")
+                if spool["id"] not in loaded and self.is_slot_location(loc):
+                    home = extra_value(spool, "home_location") or None
+                    self.sm.patch_spool(spool["id"], {"location": home})
+                    log.info("Spool #%s isn't loaded: location %s -> %s", spool["id"], loc, home)
+        except httpx.HTTPError as e:
+            log.warning("Could not check spool locations: %s", e)
 
     # Manual actions (from the UI) --------------------------------------------
     def _slot_info(self, serial: str, key: str) -> dict | None:

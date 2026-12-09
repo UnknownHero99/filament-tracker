@@ -15,5 +15,7 @@ COPY app ./app
 COPY apk/ /dist/
 
 ENV CONFIG_PATH=/config/config.yaml DUMPS_DIR=/dumps DATA_DIR=/data DIST_DIR=/dist
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

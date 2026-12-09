@@ -88,6 +88,7 @@ async def spoolman_error(_, exc: httpx.HTTPError):
 def info():
     apk = os.path.join(cfg.dist_dir, APK_NAME)
     return {
+        "version": os.environ.get("APP_VERSION", "dev")[:12],
         "spoolman_ready": spoolman.ready,
         "spoolman_public_url": cfg.spoolman_public_url,
         "printers": [{"serial": p.serial, "name": p.name} for p in cfg.printers],

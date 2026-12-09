@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+import uuid
 
 import httpx
 
@@ -307,13 +308,17 @@ class Tracker:
     def _finish_job(self, p: PrinterConfig, job: dict, status: str, slots: list[dict]) -> None:
         factor = 1.0 if status == "FINISH" else max(0.0, min(float(job.get("percent") or 0), 100.0)) / 100
         filaments = None
-        if self.cfg.fetch_3mf and factor > 0 and (job.get("gcode_file") or job.get("name")):
-            data = fetch_3mf(p.host, p.access_code, job.get("gcode_file"), job.get("name"))
+        note = ""
+        if not self.cfg.fetch_3mf:
+            note = "reading the print file is turned off (fetch_3mf)"
+        elif factor > 0 and (job.get("gcode_file") or job.get("name")):
+            data, note = fetch_3mf(p.host, p.access_code, job.get("gcode_file"), job.get("name"))
             if data:
                 try:
                     filaments = filaments_from_3mf(data, plate_from_gcode_file(job.get("gcode_file")))
                 except Exception as e:
                     log.warning("Could not read .3mf: %s", e)
+                    note = f"couldn't read the print file ({e})"
         # Fill in spools assigned during the print.
         stored = self.store.slots(p.serial)
         for key, info in job["slots"].items():
@@ -330,7 +335,12 @@ class Tracker:
                 self.sm.use(it["spool_id"], it["grams"])
             except httpx.HTTPError as e:
                 it["error"] = str(e)
+        if source == "remain" and not items and job["slots"]:
+            note = (note + ". " if note else "") + (
+                "The AMS remaining % didn't change; it only moves in 1 % steps (about 10 g on a 1 kg spool)"
+            )
         entry = {
+            "id": uuid.uuid4().hex[:12],
             "time": time.time(),
             "started": job.get("started"),
             "printer": p.name,
@@ -341,6 +351,12 @@ class Tracker:
             "source": source,
             "items": items,
             "unattributed": unattributed,
+            "note": note if source != "3mf" else "",
+            "slots_used": [
+                {"slot": k, "label": i.get("label", k), "spool_id": i.get("spool_id"), "color": i.get("color"),
+                 "tray_type": i.get("tray_type")}
+                for k, i in job["slots"].items()
+            ],
         }
         log.info("[%s] print %s (%s): %s", p.name, status, source, items)
         self.store.add_history(entry)

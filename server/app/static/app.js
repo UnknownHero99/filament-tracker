@@ -1174,9 +1174,11 @@ async function showScanResult(uid) {
 // ---------------------------------------------------------------------------
 // History
 // ---------------------------------------------------------------------------
+let historyCache = [];
 async function loadHistory() {
   try {
     const hist = await api("/api/history");
+    historyCache = hist;
     await ensureSpools();
     const byId = Object.fromEntries(state.spools.map((s) => [s.id, s]));
     $("#history-list").innerHTML = hist.length
@@ -1194,15 +1196,90 @@ function renderHistory(h, byId) {
     .map((i) => {
       const s = byId[i.spool_id];
       return `<li>${swatch(s?.color_hex)}<span class="grow">${esc(i.label)} → ${i.spool_id ? esc(s ? spoolTitle(s) : "#" + i.spool_id) : "<em>no spool</em>"}</span>
-        <strong>${i.grams} g</strong>${i.error ? `<span class="pill danger" title="${esc(i.error)}">not booked</span>` : ""}</li>`;
+        <strong>${i.grams} g</strong>${i.manual ? `<span class="pill">by hand</span>` : ""}${i.error ? `<span class="pill danger" title="${esc(i.error)}">not booked</span>` : ""}</li>`;
     })
     .join("");
   const un = (h.unattributed || []).map((u) => `<li class="muted">${esc(u.type)} #${esc(u.color)}: ${u.grams} g not matched to a slot</li>`).join("");
+  const measured = h.items.filter((i) => !i.manual).length;
+  const source = measured ? (h.source === "3mf" ? "from the sliced file" : "from the AMS remaining %") : "";
+  const empty = !h.items.length;
+  const note = !h.note || h.source === "3mf"
+    ? ""
+    : empty
+      ? `<div class="notice warn" style="margin-top:8px">Usage couldn't be measured: ${esc(h.note)}.</div>`
+      : measured
+        ? `<div class="notice info" style="margin-top:8px">Not exact: ${esc(h.note)}.</div>`
+        : `<div class="muted small" style="margin-top:6px">Not measured automatically: ${esc(h.note)}.</div>`;
   return `<div class="card">
     <div class="row"><strong class="grow">${esc(h.job || "Print")}</strong>
       <span class="pill ${cls}">${esc(h.status.toLowerCase())}${h.status !== "FINISH" && h.percent != null ? ` @ ${h.percent}%` : ""}</span></div>
-    <div class="muted small">${esc(h.printer)} · ${timeAgo(h.time)} · ${Math.round(total)} g · from ${h.source === "3mf" ? "sliced file" : "AMS remaining %"}</div>
-    <ul class="hist-items">${items || '<li class="muted">No usage detected</li>'}${un}</ul></div>`;
+    <div class="muted small">${esc([h.printer, timeAgo(h.time), `${Math.round(total)} g`, source].filter(Boolean).join(" · "))}</div>
+    <ul class="hist-items">${items || '<li class="muted">No usage booked</li>'}${un}</ul>
+    ${note}
+    <div class="row" style="margin-top:8px"><button class="btn ${empty ? "" : "ghost "}small" data-act="hist-usage" data-id="${esc(h.id)}">${empty ? "Enter usage" : "Add usage"}</button></div></div>`;
+}
+
+/** Book grams by hand for a print the tracker couldn't measure. */
+async function openManualUsage(id) {
+  const h = historyCache.find((x) => x.id === id);
+  if (!h) return;
+  await ensureSpools();
+  const rows = (h.slots_used && h.slots_used.length ? h.slots_used : [{ slot: "", label: "", spool_id: null }]).map((r) => ({ ...r }));
+  const options = (sel) =>
+    `<option value="">Choose spool…</option>` +
+    state.spools
+      .map((s) => `<option value="${s.id}"${s.id === sel ? " selected" : ""}>${esc(spoolTitle(s))}${s.location ? " · " + esc(s.location) : ""} (${grams(s.remaining_weight)})</option>`)
+      .join("");
+  const render = () => {
+    $("#mu-rows").innerHTML = rows
+      .map(
+        (r, i) => `<div class="mu-row" data-i="${i}">
+          ${r.label ? `<div class="section-label" style="margin:0 0 4px">${esc(r.label)}${r.tray_type ? " · " + esc(r.tray_type) : ""}</div>` : ""}
+          <div class="row" style="gap:8px;flex-wrap:nowrap">
+            <select class="mu-spool grow" style="min-width:0">${options(r.spool_id)}</select>
+            <input class="mu-grams" type="number" inputmode="decimal" min="0" step="0.1" placeholder="g" style="width:90px" value="${r.grams ?? ""}">
+          </div></div>`
+      )
+      .join("");
+  };
+  openSheet(
+    `Usage · ${h.job || "Print"}`,
+    `<p class="muted small" style="margin-top:0">Enter the grams this print used. Bambu Studio shows them in the slice
+       preview, per filament. They're deducted from the spools in Spoolman.</p>
+     <div id="mu-rows" class="stack"></div>
+     <div class="row" style="margin-top:10px"><button class="btn ghost small" id="mu-add">+ Another spool</button></div>
+     <div class="row" style="margin-top:14px"><button class="btn" id="mu-save">Book usage</button></div>`
+  );
+  render();
+  const collect = () =>
+    [...$("#mu-rows").querySelectorAll(".mu-row")].forEach((el) => {
+      const r = rows[Number(el.dataset.i)];
+      r.spool_id = Number(el.querySelector(".mu-spool").value) || null;
+      const g = parseFloat(el.querySelector(".mu-grams").value);
+      r.grams = isNaN(g) ? null : g;
+    });
+  $("#mu-add").onclick = () => {
+    collect();
+    rows.push({ slot: "", label: "", spool_id: null });
+    render();
+  };
+  $("#mu-save").onclick = async () => {
+    collect();
+    const items = rows
+      .filter((r) => r.grams > 0)
+      .map((r) => ({ spool_id: r.spool_id, grams: r.grams, slot: r.slot || null, label: r.label || null }));
+    if (!items.length) return toast("Enter the grams used", true);
+    if (items.some((i) => !i.spool_id)) return toast("Choose a spool for each row", true);
+    try {
+      await api(`/api/history/${encodeURIComponent(id)}/usage`, { json: { items } });
+      closeSheet();
+      toast(`Booked ${Math.round(items.reduce((a, i) => a + i.grams, 0))} g`);
+      state.spools = [];
+      loadHistory();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,6 +1311,7 @@ document.addEventListener("click", (e) => {
   else if (act === "dump") openDump(id).catch((err) => toast(err.message, true));
   else if (act === "group") openGroup(id);
   else if (act === "sync") openSync(serial);
+  else if (act === "hist-usage") openManualUsage(id).catch((err) => toast(err.message, true));
 });
 
 $(".tabs").addEventListener("click", (e) => {

@@ -58,6 +58,16 @@ class StateStore:
             del hist[HISTORY_LIMIT:]
             self.save()
 
+    def update_history(self, entry_id: str, fn) -> dict | None:
+        """Changes one history entry (found by id, or by time for entries from before ids) and saves."""
+        with self.lock:
+            for h in self.data["history"]:
+                if h.get("id") == entry_id or (not h.get("id") and f"t{h.get('time')}" == entry_id):
+                    fn(h)
+                    self.save()
+                    return dict(h)
+            return None
+
     def history(self) -> list[dict]:
         with self.lock:
             return list(self.data["history"])

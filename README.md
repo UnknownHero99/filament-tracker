@@ -78,6 +78,11 @@ slot(s) that fed it during the print, using type, color and Bambu filament ID. F
 scaled by their progress %. If the download fails, it falls back to the AMS *remaining %* (Bambu tags
 only). Every print appears on the **History** tab.
 
+**The printer needs a microSD card for exact usage.** Without one, the printer doesn't keep a copy of the print
+file, so the tracker can only use the AMS remaining %. That only changes in 1 % steps (about 10 g on a 1 kg spool),
+so small prints show no usage. When a print couldn't be measured, History says why, and **Enter usage** lets you
+book the grams by hand (Bambu Studio shows them per filament in the slice preview).
+
 ### Adding spools
 **Spools → + New spool**:
 1. Pick the filament: one already in your Spoolman, or any 1.75 mm filament from SpoolmanDB (the community

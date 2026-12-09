@@ -107,3 +107,23 @@ def test_usage_remain_fallback():
     items, _, source = compute_usage(slots, None, {"0-0": 77, "0-1": None}, 1.0)
     assert source == "remain"
     assert items == [{"slot": "0-0", "label": "A1", "spool_id": 1, "grams": 30.0}]
+
+
+def test_history_update_by_id_and_legacy_time(tmp_path):
+    from app.state import StateStore
+
+    store = StateStore(str(tmp_path))
+    store.add_history({"id": "abc", "time": 1.5, "items": []})
+    store.add_history({"time": 2.5, "items": []})  # recorded before entries had ids
+    assert store.update_history("abc", lambda h: h["items"].append({"grams": 3}))["items"] == [{"grams": 3}]
+    assert store.update_history("t2.5", lambda h: h["items"].append({"grams": 1}))["items"] == [{"grams": 1}]
+    assert store.update_history("nope", lambda h: None) is None
+    # persisted
+    assert StateStore(str(tmp_path)).history()[1]["items"] == [{"grams": 3}]
+
+
+def test_fetch_3mf_reports_why():
+    from app.ftps import fetch_3mf
+
+    data, why = fetch_3mf("127.0.0.1", "x", "/data/Metadata/plate_1.gcode", "job")
+    assert data is None and "couldn't download" in why

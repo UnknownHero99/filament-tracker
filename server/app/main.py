@@ -141,7 +141,39 @@ def import_written(body: WrittenImport):
 
 @app.get("/api/history")
 def history():
-    return store.history()
+    return [{**h, "id": h.get("id") or f"t{h.get('time')}"} for h in store.history()]
+
+
+class UsageItem(BaseModel):
+    spool_id: int
+    grams: float
+    slot: str | None = None
+    label: str | None = None
+
+
+class ManualUsageBody(BaseModel):
+    items: list[UsageItem]
+
+
+@app.post("/api/history/{entry_id}/usage")
+def add_manual_usage(entry_id: str, body: ManualUsageBody):
+    """Books usage by hand for a print the tracker couldn't measure (or measured wrong)."""
+    items = [i for i in body.items if i.grams > 0]
+    if not items:
+        raise HTTPException(400, "Enter the grams used")
+    if not any(h.get("id") == entry_id or f"t{h.get('time')}" == entry_id for h in store.history()):
+        raise HTTPException(404, "unknown print")
+    booked = []
+    for i in items:
+        try:
+            spoolman.use(i.spool_id, i.grams)
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"Spoolman refused usage for spool #{i.spool_id}: {e}")
+        booked.append({"slot": i.slot or "", "label": i.label or "Manual", "spool_id": i.spool_id,
+                       "grams": round(i.grams, 2), "manual": True})
+    entry = store.update_history(entry_id, lambda h: h["items"].extend(booked))
+    log.info("Manual usage for %s: %s", entry_id, booked)
+    return {**entry, "id": entry.get("id") or entry_id}
 
 
 # Spools ----------------------------------------------------------------------

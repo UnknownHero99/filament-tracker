@@ -57,25 +57,35 @@ def candidate_paths(gcode_file: str | None, subtask_name: str | None) -> list[st
     return uniq
 
 
-def fetch_3mf(host: str, access_code: str, gcode_file: str | None, subtask_name: str | None) -> bytes | None:
+NO_FILES = (
+    "the printer has no print files stored - most likely there's no microSD card in it. "
+    "Insert one so the printer keeps a copy of each print and the tracker can read the exact grams."
+)
+
+
+def fetch_3mf(host: str, access_code: str, gcode_file: str | None, subtask_name: str | None) -> tuple[bytes | None, str]:
+    """Returns (file contents, "") or (None, why it couldn't be downloaded)."""
     ftp = ImplicitFTP_TLS(context=_context(), timeout=30)
     try:
         ftp.connect(host, 990)
         ftp.login("bblp", access_code)
         ftp.prot_p()
         paths = candidate_paths(gcode_file, subtask_name)
-        # Fall back to listing the usual folders for a file named after the job.
+        listed: dict[str, list[str]] = {}
+        for d in ("/cache", "/"):
+            try:
+                listed[d] = ftp.nlst(d)
+            except ftplib.all_errors:
+                listed[d] = []
+        # Also look for a file named after the job in the usual folders.
         if subtask_name:
-            for d in ("/cache", "/"):
-                try:
-                    for name in ftp.nlst(d):
-                        base = os.path.basename(name)
-                        if base.lower().endswith(".3mf") and base.startswith(subtask_name):
-                            full = name if name.startswith("/") else f"{d.rstrip('/')}/{base}"
-                            if full not in paths:
-                                paths.append(full)
-                except ftplib.all_errors:
-                    pass
+            for d, names in listed.items():
+                for name in names:
+                    base = os.path.basename(name)
+                    if base.lower().endswith(".3mf") and base.startswith(subtask_name):
+                        full = name if name.startswith("/") else f"{d.rstrip('/')}/{base}"
+                        if full not in paths:
+                            paths.append(full)
         for path in paths:
             buf = io.BytesIO()
             try:
@@ -84,12 +94,15 @@ def fetch_3mf(host: str, access_code: str, gcode_file: str | None, subtask_name:
                 continue
             if buf.tell():
                 log.info("Downloaded %s (%d bytes)", path, buf.tell())
-                return buf.getvalue()
+                return buf.getvalue(), ""
+        if not any(listed.values()):
+            log.warning("No files on the printer (no SD card?)")
+            return None, NO_FILES
         log.warning("Could not find the .3mf on the printer (tried %s)", paths)
-        return None
+        return None, f"the print file wasn't found on the printer (looked for {', '.join(paths) or 'nothing to look for'})"
     except ftplib.all_errors as e:
         log.warning("FTPS download failed: %s", e)
-        return None
+        return None, f"couldn't download the print file from the printer over FTPS ({e})"
     finally:
         try:
             ftp.close()

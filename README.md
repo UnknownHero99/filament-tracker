@@ -146,6 +146,10 @@ Things to know:
 
 Without the app you can still download any dump as `.mct` / `.bin` for MIFARE Classic Tool.
 
+## Tag holder for any spool
+[`hardware/tag-holder`](hardware/tag-holder) has a printable clip-in holder for the tags. It fits spools with a
+50–80 mm centre hole and puts the tag where the AMS reads it. Check the tag position notes there before printing a batch.
+
 ## Builds (GitHub Actions)
 
 Every push to `main` runs [`.github/workflows/build.yml`](.github/workflows/build.yml):

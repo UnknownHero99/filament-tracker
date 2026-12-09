@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from .config import load_config
 from .dumps import DumpError, DumpLibrary, pick_next, rotation_order, to_bin, to_mct, written_info
 from .library import LibrarySync
-from .spoolman import Spoolman, extra_value, spool_summary
+from .spoolman import Spoolman, empty_spool_weight, extra_value, filament_summary, spool_summary
 from .state import StateStore
 from .tracker import Tracker
 from .util import norm_uid, uid_variants
@@ -171,6 +171,124 @@ def link_tag(spool_id: int, body: TagLinkBody):
             values["tag_dump"] = f"{known.name} ({known.path})"
     spoolman.set_extra(spool_id, **values)
     return spool_summary(spoolman.get_spool(spool_id))
+
+
+class RemainingBody(BaseModel):
+    grams: float | None = None  # filament left
+    gross: float | None = None  # spool + filament on a scale
+    empty_weight: float | None = None  # empty spool weight; saved on the spool when given
+    percent: float | None = None  # rough estimate, of the initial weight
+
+
+@app.post("/api/spools/{spool_id}/remaining")
+def set_remaining(spool_id: int, body: RemainingBody):
+    spool = spoolman.get_spool(spool_id)
+    update: dict = {}
+    if body.gross is not None:
+        empty = body.empty_weight if body.empty_weight is not None else empty_spool_weight(spool)
+        if empty is None:
+            raise HTTPException(400, "Enter the weight of the empty spool")
+        if body.empty_weight is not None and body.empty_weight != spool.get("spool_weight"):
+            update["spool_weight"] = body.empty_weight
+        grams = body.gross - empty
+    elif body.percent is not None:
+        initial = spool.get("initial_weight") or (spool.get("filament") or {}).get("weight")
+        if not initial:
+            raise HTTPException(400, "This spool has no initial weight; enter grams instead")
+        grams = initial * body.percent / 100
+    elif body.grams is not None:
+        grams = body.grams
+    else:
+        raise HTTPException(400, "Nothing to set")
+    initial = spool.get("initial_weight")
+    if initial and grams > initial:
+        if body.gross is None:
+            grams = initial
+        else:  # the scale says there's more than we thought: raise the initial weight too
+            update["initial_weight"] = round(grams, 1)
+    update["remaining_weight"] = round(max(grams, 0), 1)
+    spoolman.patch_spool(spool_id, update)
+    log.info("Spool %s: remaining set to %.0f g", spool_id, update["remaining_weight"])
+    return spool_summary(spoolman.get_spool(spool_id))
+
+
+@app.get("/api/filaments")
+def filaments():
+    return [filament_summary(f) for f in spoolman.filaments()]
+
+
+class NewSpoolBody(BaseModel):
+    group_id: str  # tag library variant the tags will be written from
+    filament_id: int | None = None  # existing Spoolman filament; default: the Bambu filament of the variant
+    initial_weight: float | None = None  # filament on a full spool (g)
+    percent: float | None = None  # how full it is now; default 100
+    remaining_weight: float | None = None  # or grams left
+    spool_weight: float | None = None  # empty spool (g)
+    location: str | None = None
+
+
+@app.post("/api/spools/new")
+def new_spool(body: NewSpoolBody):
+    """Adds a spool to Spoolman for a tag-library variant; the UI then writes its tags."""
+    g = _group_or_404(body.group_id)
+    if not g.writable:
+        raise HTTPException(400, "None of this filament's dumps can be written")
+    info = g.writable[0].info
+    initial = body.initial_weight or info.get("spool_weight_g") or 1000
+    if body.filament_id:
+        filament_id = body.filament_id
+    else:
+        filament_id = spoolman.find_or_create_bambu_filament(
+            material=g.material or info["filament_type"],
+            name=f"{g.type_name} {g.color_name}" if g.color_name else g.type_name,
+            color_hex=g.color_hex,
+            info_idx=g.material_id or None,
+            weight=initial,
+        )
+    if body.remaining_weight is not None:
+        remaining = body.remaining_weight
+    else:
+        remaining = initial * (body.percent if body.percent is not None else 100) / 100
+    spool = spoolman.create_spool(
+        filament_id,
+        initial_weight=initial,
+        remaining_weight=round(min(max(remaining, 0), initial), 1),
+        spool_weight=body.spool_weight or None,
+        location=body.location or None,
+        comment="Added in Filament Tracker",
+    )
+    log.info("New spool #%s (%s)", spool["id"], g.label)
+    return {"spool": spool_summary(spoolman.get_spool(spool["id"])), "group_id": g.id}
+
+
+class SyncBody(BaseModel):
+    keys: list[str] | None = None  # slot keys; default: every slot with a reading
+
+
+@app.post("/api/printers/{serial}/sync")
+def sync_from_ams(serial: str, body: SyncBody):
+    """Sets the remaining weight of loaded spools from the AMS's remaining % estimate."""
+    spoolman.invalidate()
+    printer = next((p for p in tracker.status() if p["serial"] == serial), None)
+    if not printer:
+        raise HTTPException(404, "unknown printer")
+    changed = []
+    for slot in printer["slots"]:
+        sp = slot.get("spool")
+        if not sp or slot.get("remain") is None or (body.keys is not None and slot["key"] not in body.keys):
+            continue
+        initial = sp.get("initial_weight") or slot.get("tray_weight")
+        if not initial:
+            continue
+        grams = round(initial * slot["remain"] / 100, 1)
+        update = {"remaining_weight": grams}
+        if not sp.get("initial_weight"):
+            update["initial_weight"] = initial
+        spoolman.patch_spool(sp["id"], update)
+        changed.append({"key": slot["key"], "label": slot["label"], "spool_id": sp["id"],
+                        "before": sp.get("remaining_weight"), "after": grams})
+    log.info("AMS sync on %s: %s", serial, changed)
+    return {"changed": changed}
 
 
 # Tags & dumps ------------------------------------------------------------------

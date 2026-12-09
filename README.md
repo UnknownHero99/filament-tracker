@@ -78,6 +78,22 @@ slot(s) that fed it during the print, using type, color and Bambu filament ID. F
 scaled by their progress %. If the download fails, it falls back to the AMS *remaining %* (Bambu tags
 only). Every print appears on the **History** tab.
 
+### Adding spools
+**Spools → + New spool**: pick the filament from the tag library and set how big and how full the spool is.
+By default it's added as the Bambu Lab filament of that variant. For another brand that uses a Bambu tag, pick
+its Spoolman filament instead. In the Android app you then write its two tags right away. From then on, the
+printer recognises the spool by its tags and usage is tracked automatically.
+
+**AMS → Sync from AMS** sets loaded spools' remaining weight from the AMS's remaining % estimate. It's a
+rough guess, but useful for spools that were already partly used. You see before → after and tick which to apply.
+
+### Spools you don't know the amount of
+Open a spool → **Update how much is left**. You can:
+- weigh the whole spool and enter the empty spool weight (most accurate; the empty weight is remembered on the spool)
+- use the AMS reading, if the spool is loaded with a Bambu tag
+- pick a rough guess (full, ¾, ½, ¼, nearly empty)
+- type the exact grams left
+
 ### Tags tab: writing magic tags
 1. On first start the tracker downloads the community
    [Bambu-Lab-RFID-Library](https://github.com/queengooborg/Bambu-Lab-RFID-Library) (about 9,600 real
@@ -145,16 +161,17 @@ Without the secret, CI still builds, but with a throwaway key and a warning.
 
 ## Deploying to TrueNAS (Arcane + BunkerWeb)
 
-`deploy/` holds an Arcane project that runs the published image, so nothing is built on the server:
+`deploy/` holds the Arcane project as it runs on the server: Spoolman and the tracker in one project
+(`spoolman`), with the tracker using the published image, so nothing is built on the server:
 
-- `compose.yaml`: the project. Data goes to `/mnt/Apps/filament-tracker/{dumps,data}`, and Spoolman
-  is reached over the LAN.
+- `compose.yaml`: the joint project. The tracker reaches Spoolman as `http://spoolman:8000` and keeps
+  its data in `/mnt/Apps/filament-tracker/{dumps,data}`.
 - `.env.example`: the printer settings, entered in the project's `.env` in Arcane.
 - `bunkerweb-site.env`: the `filament.bajta.net` site, modelled on `spoolman.bajta.net`.
 
 1. Optional: create the dataset **Apps/filament-tracker** in TrueNAS, so the data gets snapshots.
    Docker creates the folders otherwise.
-2. In Arcane, create a project **filament-tracker**: paste `compose.yaml`, and fill the `.env` with
+2. In Arcane, put `compose.yaml` into the **spoolman** project and fill the project's `.env` with
    your printer's IP, serial number and access code.
 3. Deploy it. To update later, redeploy, which pulls `latest`.
 4. Add `filament.bajta.net` to BunkerWeb's sites and regenerate.

@@ -151,6 +151,9 @@ class Spoolman:
             body["extra"] = {"bambu_info_idx": json.dumps(info_idx)}
         return self._req("POST", "/filament", json=body)["id"]
 
+    def filaments(self) -> list[dict]:
+        return self._req("GET", "/filament")
+
     def create_spool(self, filament_id: int, **fields: Any) -> dict:
         extra = {k: json.dumps(v) for k, v in (fields.pop("extra", None) or {}).items() if v}
         body = {"filament_id": filament_id, **{k: v for k, v in fields.items() if v is not None}}
@@ -159,6 +162,30 @@ class Spoolman:
         res = self._req("POST", "/spool", json=body)
         self.invalidate()
         return res
+
+
+def empty_spool_weight(s: dict) -> float | None:
+    """Weight of the empty spool: set on the spool, else on the filament, else on the vendor."""
+    f = s.get("filament") or {}
+    for v in (s.get("spool_weight"), f.get("spool_weight"), (f.get("vendor") or {}).get("empty_spool_weight")):
+        if v:
+            return v
+    return None
+
+
+def filament_summary(f: dict) -> dict:
+    v = f.get("vendor") or {}
+    color = f.get("color_hex") or ((f.get("multi_color_hexes") or "").split(",")[0] or None)
+    return {
+        "id": f["id"],
+        "name": f.get("name"),
+        "vendor": v.get("name"),
+        "material": f.get("material"),
+        "color_hex": norm_hex_color(color),
+        "weight": f.get("weight"),
+        "spool_weight": f.get("spool_weight") or v.get("empty_spool_weight"),
+        "bambu_info_idx": extra_value(f, "bambu_info_idx"),
+    }
 
 
 def spool_summary(s: dict | None) -> dict | None:
@@ -175,6 +202,7 @@ def spool_summary(s: dict | None) -> dict | None:
         "color_hex": norm_hex_color(color),
         "remaining_weight": s.get("remaining_weight"),
         "initial_weight": s.get("initial_weight") or f.get("weight"),
+        "spool_weight": empty_spool_weight(s),
         "location": s.get("location"),
         "comment": s.get("comment"),
         "filament_id": f.get("id"),

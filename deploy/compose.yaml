@@ -1,19 +1,39 @@
-# Filament Tracker: keeps Spoolman in sync with the AMS, Bambu tag library + tag writer (web UI and
-# Android app). Image built by GitHub Actions from github.com/UnknownHero99/filament-tracker; it
-# includes the Android APK (served at /app.apk). Printer settings come from this project's .env
-# (see .env.example). Data lives in /mnt/Apps/filament-tracker. Update: redeploy/pull in Arcane.
-# Public as filament.bajta.net through BunkerWeb (bunkerweb-site.env).
+# + Filament Tracker (github.com/UnknownHero99/filament-tracker): keeps Spoolman in sync with the AMS,
+#   Bambu tag library + writer (web UI, Android APK at /app.apk). Printer settings in .env, data in
+#   /mnt/Apps/filament-tracker. Update: redeploy (pulls :latest).
+# Spoolman. On TrueNAS it had NO storage mount (data lived in the container layer and was lost on
+# every recreate). Data now lives on the Apps/spoolman dataset.
 x-logging: &logging
   driver: json-file
   options: { max-size: "10m", max-file: "3" }
 
 services:
-  tracker:
+  spoolman:
+    image: ghcr.io/donkie/spoolman:0.27.1@sha256:1ebb4f6a62c2e72a07f18b07ebfdbd96322f5bc2eb72570af3088f68d7c393b1
+    restart: unless-stopped
+    mem_limit: 1g
+    security_opt: ["no-new-privileges=true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;socket.create_connection((\"127.0.0.1\",8000),3)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    environment:
+      TZ: Europe/Ljubljana
+    ports: ["7912:8000"]
+    volumes:
+      - /mnt/Apps/spoolman/data:/home/app/.local/share/spoolman
+    networks: [default, proxy]
+    logging: *logging
+
+  filament-tracker:
     image: ghcr.io/unknownhero99/filament-tracker:latest
     pull_policy: always
     restart: unless-stopped
     mem_limit: 768m                   # ~200 MB with the full Bambu dump library indexed
     security_opt: ["no-new-privileges=true"]
+    depends_on: [spoolman]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/info',timeout=3)"]
       interval: 30s
@@ -22,14 +42,18 @@ services:
       retries: 3
     environment:
       TZ: Europe/Ljubljana
-      SPOOLMAN_URL: http://192.168.10.10:7912          # same host, no trip through the proxy
+      SPOOLMAN_URL: http://spoolman:8000             # same project network
       SPOOLMAN_PUBLIC_URL: https://spoolman.bajta.net
-      PRINTER_NAME: ${PRINTER_NAME:-P1S}
+      PRINTER_NAME: ${PRINTER_NAME:-P1S}           # printer settings: this project's .env
       PRINTER_HOST: ${PRINTER_HOST:-}
       PRINTER_SERIAL: ${PRINTER_SERIAL:-}
       PRINTER_ACCESS_CODE: ${PRINTER_ACCESS_CODE:-}
     ports: ["7913:8000"]
     volumes:
-      - /mnt/Apps/filament-tracker/dumps:/dumps      # dump library (git clone) + your uploads
-      - /mnt/Apps/filament-tracker/data:/data        # state.json: slots, print history, written tags
+      - /mnt/Apps/filament-tracker/dumps:/dumps      # Bambu dump library (git clone) + uploads
+      - /mnt/Apps/filament-tracker/data:/data        # slots, print history, written tags
     logging: *logging
+
+networks:
+  proxy:
+    external: true

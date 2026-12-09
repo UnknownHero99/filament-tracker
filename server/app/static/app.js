@@ -166,7 +166,8 @@ function renderPrinter(p) {
     ? `<div class="slots">${p.slots.map((s) => renderSlot(p, s)).join("")}</div>`
     : `<div class="muted small">${p.connected ? "Waiting for AMS data…" : esc(p.error || "Connecting to printer…")}</div>`;
   return `<div class="card printer">
-    <div class="printer-head"><div><h2>${esc(p.name)}</h2><div class="muted small mono">${esc(p.serial)}</div></div>${statePill}</div>
+    <div class="printer-head"><div><h2>${esc(p.name)}</h2><div class="muted small mono">${esc(p.serial)}</div></div>
+      <div class="row" style="gap:6px">${syncable(p).length ? `<button class="btn secondary small" data-act="sync" data-serial="${esc(p.serial)}">Sync from AMS</button>` : ""}${statePill}</div></div>
     ${job}${slots}</div>`;
 }
 
@@ -202,6 +203,55 @@ function renderSlot(p, s) {
     ? `<div class="muted small mono" title="Tag UID">🏷 ${esc(s.tag_uid)}${s.dump ? " · copy" : ""}</div>`
     : "";
   return `<div class="slot${s.active ? " active" : ""}">${head}${remain}${body}${tag}</div>`;
+}
+
+/** Loaded spools the AMS reports a remaining % for. */
+function syncable(p) {
+  return (p.slots || [])
+    .filter((s) => s.spool && s.remain != null && (s.spool.initial_weight || s.tray_weight))
+    .map((s) => {
+      const initial = s.spool.initial_weight || s.tray_weight;
+      return { slot: s, spool: s.spool, after: (initial * s.remain) / 100 };
+    });
+}
+
+function openSync(serial) {
+  const p = state.status && state.status.printers.find((x) => x.serial === serial);
+  if (!p) return;
+  const rows = syncable(p);
+  openSheet(
+    `Sync from AMS · ${p.name}`,
+    `<p class="muted small" style="margin-top:0">Sets each spool's remaining weight from the AMS's remaining % estimate.
+       It's a guess, good for spools that were already used before you tracked them. Weighing is more accurate.</p>
+     <div class="list">${rows
+       .map((r) => {
+         const diff = r.spool.remaining_weight == null ? null : r.after - r.spool.remaining_weight;
+         const big = diff == null || Math.abs(diff) >= 10;
+         return `<label class="item">
+           <input type="checkbox" data-key="${esc(r.slot.key)}" ${big ? "checked" : ""}>
+           ${swatch(r.spool.color_hex)}
+           <div class="grow"><div class="title">${esc(r.slot.label)} · ${esc(spoolTitle(r.spool))}</div>
+             <div class="sub">AMS: ${r.slot.remain}%</div></div>
+           <div class="side"><span class="muted">${grams(r.spool.remaining_weight)} →</span><strong>${grams(r.after)}</strong></div></label>`;
+       })
+       .join("")}</div>
+     ${rows.every((r) => r.spool.remaining_weight != null && Math.abs(r.after - r.spool.remaining_weight) < 10)
+       ? `<div class="notice info" style="margin-top:12px">Everything already matches the AMS (within 10 g).</div>` : ""}
+     <div class="row" style="margin-top:14px"><button class="btn" id="sync-go">Apply</button></div>`
+  );
+  $("#sync-go").onclick = async () => {
+    const keys = [...$("#sheet-body").querySelectorAll("input[data-key]:checked")].map((c) => c.dataset.key);
+    if (!keys.length) return toast("Nothing selected", true);
+    try {
+      const res = await api(`/api/printers/${encodeURIComponent(serial)}/sync`, { json: { keys } });
+      closeSheet();
+      toast(`Updated ${res.changed.length} spool${res.changed.length === 1 ? "" : "s"} from the AMS`);
+      state.spools = [];
+      loadStatus();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
 }
 
 function findSlot(serial, key) {
@@ -343,6 +393,7 @@ async function openSpool(id) {
        ${s.tag_dump ? `<dt>Tag dump</dt><dd>${esc(s.tag_dump)}</dd>` : ""}
        ${s.comment ? `<dt>Comment</dt><dd>${esc(s.comment)}</dd>` : ""}
      </dl>
+     <div class="row" style="margin-top:10px"><button class="btn secondary small" id="spool-remaining">Update how much is left</button></div>
      <div class="row" style="margin-top:16px">
        <button class="btn" id="spool-write">Write a tag for this spool</button>
        ${scanBtn}
@@ -350,9 +401,96 @@ async function openSpool(id) {
        ${s.tag_uid ? `<button class="btn ghost" id="spool-untag">Unlink tag</button>` : ""}
      </div>`
   );
+  $("#spool-remaining").onclick = () => openRemaining(s);
   $("#spool-write").onclick = () => chooseGroupForSpool(s);
   if ($("#spool-scan")) $("#spool-scan").onclick = () => scanTag((uid) => linkTag(s.id, { uid }));
   if ($("#spool-untag")) $("#spool-untag").onclick = () => linkTag(s.id, { uid: null, dump_id: null });
+}
+
+/** AMS slot currently holding this spool, if the AMS reports a remaining % for it. */
+function amsReadingFor(spoolId) {
+  for (const p of (state.status && state.status.printers) || []) {
+    for (const sl of p.slots || []) {
+      if (sl.spool && sl.spool.id === spoolId && sl.remain != null) return { printer: p, slot: sl };
+    }
+  }
+  return null;
+}
+
+function openRemaining(s) {
+  const initial = s.initial_weight;
+  const ams = amsReadingFor(s.id);
+  const fractions = [
+    [100, "Full"],
+    [75, "¾"],
+    [50, "½"],
+    [25, "¼"],
+    [5, "Nearly empty"],
+  ];
+  openSheet(
+    `How much is left? · #${s.id}`,
+    `<div class="row">${swatch(s.color_hex)}<div class="grow"><strong>${esc(s.name || s.material || "")}</strong>
+       <div class="muted small">Now: ${grams(s.remaining_weight)}${initial ? ` of ${grams(initial)}` : ""}</div></div></div>
+
+     <div class="section-label">Weigh it (most accurate)</div>
+     <div class="muted small">Put the whole spool on a kitchen scale.</div>
+     <div class="form-grid">
+       <label>Scale shows (g)<input id="rem-gross" type="number" inputmode="decimal" min="0" step="1" placeholder="e.g. 935"></label>
+       <label>Empty spool (g)<input id="rem-empty" type="number" inputmode="decimal" min="0" step="1"
+         value="${s.spool_weight ?? ""}" placeholder="e.g. 250"></label>
+     </div>
+     <div id="rem-preview" class="muted small" style="min-height:1.4em"></div>
+     <button class="btn" id="rem-weigh" disabled>Save weighed amount</button>
+
+     ${ams ? `<div class="section-label">AMS estimate</div>
+       <button class="btn secondary" id="rem-ams">Use AMS: ${ams.slot.remain}%${initial ? ` ≈ ${grams((initial * ams.slot.remain) / 100)}` : ""}
+         <span class="muted small">(${esc(ams.printer.name)} ${esc(ams.slot.label)})</span></button>` : ""}
+
+     <div class="section-label">Rough guess</div>
+     ${initial
+       ? `<div class="chips" style="margin:0">${fractions
+           .map(([pct, label]) => `<button class="chip" data-pct="${pct}">${label} <span class="muted">${grams((initial * pct) / 100)}</span></button>`)
+           .join("")}</div>`
+       : `<div class="muted small">Set the spool's initial weight in Spoolman to use quick guesses.</div>`}
+
+     <div class="section-label">Exact grams left</div>
+     <div class="row"><input id="rem-grams" type="number" inputmode="decimal" min="0" step="1" placeholder="g of filament" class="grow">
+       <button class="btn secondary" id="rem-save-grams">Save</button></div>`
+  );
+  const gross = $("#rem-gross");
+  const empty = $("#rem-empty");
+  const preview = () => {
+    const g = parseFloat(gross.value);
+    const e = parseFloat(empty.value);
+    const ok = !isNaN(g) && !isNaN(e);
+    $("#rem-weigh").disabled = !ok;
+    $("#rem-preview").textContent = ok
+      ? g - e < 0
+        ? "That's less than the empty spool: check the numbers."
+        : `= ${Math.round(g - e)} g of filament`
+      : "";
+  };
+  gross.oninput = empty.oninput = preview;
+  const save = async (body) => {
+    try {
+      const res = await api(`/api/spools/${s.id}/remaining`, { json: body });
+      toast(`#${s.id}: ${grams(res.remaining_weight)} left`);
+      await loadSpools();
+      if (state.tab === "ams") loadStatus();
+      openSpool(s.id);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+  $("#rem-weigh").onclick = () => save({ gross: parseFloat(gross.value), empty_weight: parseFloat(empty.value) });
+  $("#rem-save-grams").onclick = () => {
+    const g = parseFloat($("#rem-grams").value);
+    if (isNaN(g)) return toast("Enter grams", true);
+    save({ grams: g });
+  };
+  if ($("#rem-ams")) $("#rem-ams").onclick = () => save({ percent: ams.slot.remain });
+  $("#sheet-body").querySelectorAll("[data-pct]").forEach((b) => (b.onclick = () => save({ percent: Number(b.dataset.pct) })));
+  setTimeout(() => gross.focus(), 50);
 }
 
 async function linkTag(spoolId, body) {
@@ -366,12 +504,11 @@ async function linkTag(spoolId, body) {
   }
 }
 
-async function chooseGroupForSpool(spool) {
+/** Pick a filament variant from the tag library. */
+function groupPicker(title, intro, prefs, onPick) {
   openSheet(
-    "Which filament should the tag say?",
-    `<p class="muted small" style="margin-top:0">The AMS shows the material and color stored on the tag, so pick the
-       variant that matches <strong>${esc(spool.name || spool.material)}</strong>. A fresh dump of that variant is
-       chosen for you, so every tag gets its own UID.</p>
+    title,
+    `${intro}
      <input type="search" id="dp-search" placeholder="Search filaments, e.g. matte black…" style="margin-bottom:12px">
      <div id="dp-list" class="list"></div>`
   );
@@ -379,8 +516,8 @@ async function chooseGroupForSpool(spool) {
   const render = async () => {
     const mine = ++seq;
     const params = new URLSearchParams({ q: $("#dp-search").value.trim(), limit: "40" });
-    if (spool.material) params.set("prefer_material", spool.material);
-    if (spool.color_hex) params.set("color", spool.color_hex);
+    if (prefs.material) params.set("prefer_material", prefs.material);
+    if (prefs.color) params.set("color", prefs.color);
     let res;
     try {
       res = await api(`/api/groups?${params}`);
@@ -395,9 +532,121 @@ async function chooseGroupForSpool(spool) {
   $("#dp-search").oninput = debounce(render, 250);
   $("#dp-list").onclick = (e) => {
     const b = e.target.closest("[data-pick]");
-    if (b) writeNextFromGroup(b.dataset.pick, spool.id);
+    if (b) onPick(b.dataset.pick);
   };
   render();
+  setTimeout(() => $("#dp-search") && $("#dp-search").focus(), 50);
+}
+
+function chooseGroupForSpool(spool) {
+  groupPicker(
+    "Which filament should the tag say?",
+    `<p class="muted small" style="margin-top:0">The AMS shows the material and color stored on the tag, so pick the
+       variant that matches <strong>${esc(spool.name || spool.material)}</strong>. A fresh dump of that variant is
+       chosen for you, so every tag gets its own UID.</p>`,
+    { material: spool.material, color: spool.color_hex },
+    (groupId) => writeNextFromGroup(groupId, spool.id)
+  );
+}
+
+function newSpool() {
+  groupPicker(
+    "New spool",
+    `<p class="muted small" style="margin-top:0">Pick the filament. It's added to Spoolman, then you write its two tags,
+       and the printer tracks it from there.</p>`,
+    {},
+    (groupId) => newSpoolForm(groupId).catch((e) => toast(e.message, true))
+  );
+}
+
+async function newSpoolForm(groupId) {
+  const [g, fils] = await Promise.all([api(`/api/groups/${encodeURIComponent(groupId)}?limit=1`), api("/api/filaments")]);
+  const full = (g.items[0] && g.items[0].weight_g) || 1000;
+  const mat = (g.material || "").toUpperCase();
+  const others = fils
+    .filter((f) => !(f.bambu_info_idx && f.bambu_info_idx === g.material_id && f.color_hex === g.color_hex))
+    .sort(
+      (a, b) =>
+        ((a.material || "").toUpperCase() === mat ? 0 : 1) - ((b.material || "").toUpperCase() === mat ? 0 : 1) ||
+        colorDistance(a.color_hex, g.color_hex) - colorDistance(b.color_hex, g.color_hex)
+    );
+  const fracs = [
+    [100, "Full"],
+    [75, "¾"],
+    [50, "½"],
+    [25, "¼"],
+  ];
+  let pct = 100;
+  openSheet(
+    "New spool",
+    `<div class="stack">
+      <div class="row">${swatch(g.color_hex, "lg")}<div class="grow"><strong>${esc(g.label)}</strong>
+        <div class="muted small">Tags: ${g.unused} unused dump${g.unused === 1 ? "" : "s"} of this filament</div></div>
+        <button class="btn ghost small" id="ns-back">Change</button></div>
+      <label class="field">Filament in Spoolman
+        <select id="ns-filament">
+          <option value="">Bambu Lab ${esc(g.label)} (created if missing)</option>
+          ${others.length ? `<optgroup label="Other filament (e.g. a different brand with this tag)">${others
+            .map((f) => `<option value="${f.id}">${esc([f.vendor, f.name, f.material].filter(Boolean).join(" · "))}</option>`)
+            .join("")}</optgroup>` : ""}
+        </select></label>
+      <div class="form-grid">
+        <label>Full spool (g)<input id="ns-initial" type="number" inputmode="decimal" min="1" value="${full}"></label>
+        <label>Empty spool (g)<input id="ns-empty" type="number" inputmode="decimal" min="0" placeholder="optional"></label>
+      </div>
+      <div><div class="section-label" style="margin-top:4px">How full is it?</div>
+        <div class="chips" id="ns-pct" style="margin:0">${fracs
+          .map(([v, l]) => `<button class="chip" data-pct="${v}" aria-pressed="${v === 100}">${l}</button>`)
+          .join("")}</div>
+        <input id="ns-grams" type="number" inputmode="decimal" min="0" placeholder="…or grams left" style="margin-top:8px"></div>
+      <label class="field">Location<input id="ns-location" type="text" placeholder="optional, e.g. Shelf 2"></label>
+      <button class="btn" id="ns-go">${canWrite() ? "Add to Spoolman & write tags" : "Add to Spoolman"}</button>
+      ${canWrite() ? "" : `<div class="muted small">Write the tags later from the Android app: open the spool → Write a tag.</div>`}
+    </div>`
+  );
+  const fsel = $("#ns-filament");
+  fsel.onchange = () => {
+    const f = fils.find((x) => String(x.id) === fsel.value);
+    if (f && f.weight) $("#ns-initial").value = f.weight;
+    if (f && f.spool_weight && !$("#ns-empty").value) $("#ns-empty").value = f.spool_weight;
+  };
+  $("#ns-back").onclick = newSpool;
+  $("#ns-pct").onclick = (e) => {
+    const b = e.target.closest("[data-pct]");
+    if (!b) return;
+    pct = Number(b.dataset.pct);
+    $("#ns-grams").value = "";
+    $("#ns-pct").querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", c === b));
+  };
+  $("#ns-grams").oninput = () =>
+    $("#ns-pct").querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", !$("#ns-grams").value && c.dataset.pct == pct));
+  $("#ns-go").onclick = async () => {
+    const num = (id) => {
+      const v = parseFloat($(id).value);
+      return isNaN(v) ? null : v;
+    };
+    const body = {
+      group_id: g.id,
+      filament_id: fsel.value ? Number(fsel.value) : null,
+      initial_weight: num("#ns-initial"),
+      spool_weight: num("#ns-empty"),
+      location: $("#ns-location").value.trim() || null,
+    };
+    if (num("#ns-grams") != null) body.remaining_weight = num("#ns-grams");
+    else body.percent = pct;
+    $("#ns-go").disabled = true;
+    try {
+      const res = await api("/api/spools/new", { json: body });
+      toast(`Spool #${res.spool.id} added to Spoolman`);
+      state.spools = await api("/api/spools");
+      if (state.tab === "spools") renderSpools();
+      if (canWrite()) writeNextFromGroup(res.group_id, res.spool.id);
+      else openSpool(res.spool.id);
+    } catch (e) {
+      $("#ns-go").disabled = false;
+      toast(e.message, true);
+    }
+  };
 }
 
 /** Rotation: ask the server for the next unused dump of a filament variant and open the write sheet. */
@@ -864,6 +1113,7 @@ document.addEventListener("click", (e) => {
   else if (act === "spool") openSpool(Number(id));
   else if (act === "dump") openDump(id).catch((err) => toast(err.message, true));
   else if (act === "group") openGroup(id);
+  else if (act === "sync") openSync(serial);
 });
 
 $(".tabs").addEventListener("click", (e) => {
@@ -876,6 +1126,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSheet();
 });
 $("#spool-search").oninput = renderSpools;
+$("#new-spool-btn").onclick = newSpool;
 $("#dump-search").oninput = debounce(() => {
   state.dumpLimit = 100;
   loadDumps();

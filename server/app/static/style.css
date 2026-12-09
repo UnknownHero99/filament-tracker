@@ -101,12 +101,19 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px; }
 .btn.danger { background: var(--danger-soft); color: var(--danger); }
 .btn.small { padding: 5px 10px; min-height: 32px; font-size: 13px; }
 .btn:disabled { opacity: .5; cursor: default; }
-input[type="search"], input[type="text"], select {
+input[type="search"], input[type="text"], input[type="number"], select {
   width: 100%; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--border); background: var(--surface);
 }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 8px 0 4px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+#sheet-body .section-label { margin-top: 18px; }
+#sheet-body .row input { min-width: 0; }
 .toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
-.toolbar input { flex: 1; min-width: 180px; }
+.toolbar input { flex: 1; min-width: 160px; }
+label.item { cursor: pointer; }
+label.item input[type="checkbox"] { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
 
 .pill {
   display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 99px;

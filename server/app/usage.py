@@ -34,6 +34,7 @@ def compute_usage(
     filaments: list[dict] | None,
     current_remain: dict[str, int | None],
     factor: float,
+    mapping: list[str | None] | None = None,
 ) -> tuple[list[dict], list[dict], str]:
     """Returns (items per slot, unattributed filaments, source)."""
     grams: dict[str, float] = {}
@@ -52,7 +53,10 @@ def compute_usage(
                     for k, d in deltas.items():
                         grams[k] = grams.get(k, 0) + g * d / total
                     continue
-            key = match_filament(f, job_slots)
+            # The printer's own filament -> slot map is exact; fall back to matching type and color.
+            idx = (f.get("id") or 0) - 1
+            key = mapping[idx] if mapping and 0 <= idx < len(mapping) and mapping[idx] in job_slots else None
+            key = key or match_filament(f, job_slots)
             if key is None:
                 unattributed.append({"type": f.get("type"), "color": f.get("color"), "grams": round(g, 2)})
                 continue

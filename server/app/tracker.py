@@ -10,7 +10,7 @@ import uuid
 
 import httpx
 
-from .bambu import PrinterClient, active_slot, extract_slots, label_for_key, slot_signature
+from .bambu import job_mapping, PrinterClient, active_slot, extract_slots, label_for_key, slot_signature
 from .config import Config, PrinterConfig
 from .dumps import DumpLibrary
 from .ftps import fetch_3mf
@@ -38,6 +38,9 @@ class Tracker:
         self._queue: queue.Queue[str] = queue.Queue()
         self._pending: set[str] = set()
         self._plock = threading.Lock()
+        self._locations_checked: set[str] = set()
+        for pc in cfg.printers:
+            store.remember_printer_name(pc.serial, pc.name)
 
     # Lifecycle --------------------------------------------------------------
     def start(self) -> None:
@@ -75,11 +78,15 @@ class Tracker:
         return f"{p.name} {label}"
 
     def is_slot_location(self, loc: str | None) -> bool:
+        """A location this tracker set for a loaded spool ("X2D A1"), also under a printer's earlier names."""
         if not loc:
             return False
-        for p in self.cfg.printers:
-            if loc.startswith(p.name + " "):
-                rest = loc[len(p.name) + 1 :]
+        names = {p.name for p in self.cfg.printers}
+        for serial in self.printers:
+            names.update(self.store.printer_names(serial))
+        for name in names:
+            if loc.startswith(name + " "):
+                rest = loc[len(name) + 1 :]
                 if rest == "External" or rest.startswith("HT") or (len(rest) == 2 and rest[0] in "ABCD" and rest[1] in "1234"):
                     return True
         return False
@@ -204,7 +211,34 @@ class Tracker:
             slots = extract_slots(state)
             if self.sm.ready:
                 self._sync_slots(p, slots)
+                if p.serial not in self._locations_checked:
+                    self._locations_checked.add(p.serial)
+                    self._refresh_locations(p, slots)
             self._track_job(p, state, slots)
+
+    def _refresh_locations(self, p: PrinterConfig, slots: list[dict]) -> None:
+        """Once per start: loaded spools get this printer's current name (after a rename in the config)."""
+        stored = self.store.slots(p.serial)
+        for slot in slots:
+            spool_id = (stored.get(slot["key"]) or {}).get("spool_id")
+            if not spool_id:
+                continue
+            target = self.slot_location(p, slot["label"])
+            try:
+                spool = self.sm.get_spool(spool_id)
+                cur = spool.get("location") or ""
+                if cur == target:
+                    continue
+                suffix = " " + slot["label"]
+                if cur.endswith(suffix) and cur[: -len(suffix)].strip():
+                    # Set by this tracker under the printer's old name ("P1S A1" -> "X2D A1").
+                    self.store.remember_printer_name(p.serial, cur[: -len(suffix)])
+                    self.sm.patch_spool(spool_id, {"location": target})
+                    log.info("Spool #%s: location %s -> %s", spool_id, cur, target)
+                else:
+                    self._load(p, slot["label"], spool_id)
+            except httpx.HTTPError as e:
+                log.warning("Could not update the location of spool #%s: %s", spool_id, e)
 
     # Manual actions (from the UI) --------------------------------------------
     def _slot_info(self, serial: str, key: str) -> dict | None:
@@ -286,21 +320,27 @@ class Tracker:
             pct = state.get("mc_percent")
             if isinstance(pct, (int, float)):
                 job["percent"] = pct
-            key = active_slot(state)
-            info = next((s for s in slots if s["key"] == key), None) if key else None
-            if info and key not in job["slots"]:
-                job["slots"][key] = {
-                    "label": info["label"],
-                    "tray_type": info["tray_type"],
-                    "color": info["color"],
-                    "info_idx": info["info_idx"],
-                    "remain_start": info["remain"],
-                    "tray_weight": info["tray_weight"],
-                    "spool_id": (self.store.slots(p.serial).get(key) or {}).get("spool_id"),
-                }
-                self.store.save()
-            elif info and job["slots"][key].get("spool_id") is None:
-                job["slots"][key]["spool_id"] = (self.store.slots(p.serial).get(key) or {}).get("spool_id")
+            mapping = job_mapping(state)
+            if mapping and not job.get("mapping"):
+                job["mapping"] = mapping
+            # Slots this print uses: from the printer's filament map, plus whatever slot is feeding
+            # (auto refill can switch to another slot mid-print).
+            keys = [k for k in (job.get("mapping") or []) if k] + [active_slot(state)]
+            for key in keys:
+                info = next((s for s in slots if s["key"] == key), None) if key else None
+                if info and key not in job["slots"]:
+                    job["slots"][key] = {
+                        "label": info["label"],
+                        "tray_type": info["tray_type"],
+                        "color": info["color"],
+                        "info_idx": info["info_idx"],
+                        "remain_start": info["remain"],
+                        "tray_weight": info["tray_weight"],
+                        "spool_id": (self.store.slots(p.serial).get(key) or {}).get("spool_id"),
+                    }
+                    self.store.save()
+                elif info and job["slots"][key].get("spool_id") is None:
+                    job["slots"][key]["spool_id"] = (self.store.slots(p.serial).get(key) or {}).get("spool_id")
         elif gs in ENDED_STATES and job:
             self._finish_job(p, job, gs, slots)
             self.store.set_job(p.serial, None)
@@ -325,7 +365,7 @@ class Tracker:
             if not info.get("spool_id"):
                 info["spool_id"] = (stored.get(key) or {}).get("spool_id")
         current_remain = {s["key"]: s["remain"] for s in slots}
-        items, unattributed, source = compute_usage(job["slots"], filaments, current_remain, factor)
+        items, unattributed, source = compute_usage(job["slots"], filaments, current_remain, factor, job.get("mapping"))
 
         for it in items:
             if not it["spool_id"]:

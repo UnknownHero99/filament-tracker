@@ -58,6 +58,18 @@ class StateStore:
             del hist[HISTORY_LIMIT:]
             self.save()
 
+    def remember_printer_name(self, serial: str, name: str) -> None:
+        """Keeps every name a printer has had, so locations like "P1S A1" are still known after a rename."""
+        with self.lock:
+            names = self.data.setdefault("printer_names", {}).setdefault(serial, [])
+            if name not in names:
+                names.append(name)
+                self.save()
+
+    def printer_names(self, serial: str) -> list[str]:
+        with self.lock:
+            return list((self.data.get("printer_names") or {}).get(serial, []))
+
     def update_history(self, entry_id: str, fn) -> dict | None:
         """Changes one history entry (found by id, or by time for entries from before ids) and saves."""
         with self.lock:

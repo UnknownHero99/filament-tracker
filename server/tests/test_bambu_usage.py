@@ -127,3 +127,31 @@ def test_fetch_3mf_reports_why():
 
     data, why = fetch_3mf("127.0.0.1", "x", "/data/Metadata/plate_1.gcode", "job")
     assert data is None and "couldn't download" in why
+
+
+def test_slot_codes_and_multi_nozzle_state():
+    from app.bambu import EXTERNAL_SLOT, active_slot, job_mapping, slot_from_code
+
+    assert slot_from_code(2) == "0-2" and slot_from_code(5) == "1-1"
+    assert slot_from_code(254) == EXTERNAL_SLOT and slot_from_code(255) is None
+    assert slot_from_code(128) == "128-0"  # AMS HT on older printers
+    assert slot_from_code(0x0102) == "1-2"  # multi-nozzle encoding: AMS 1, tray 2
+    assert slot_from_code(0xFF00) is None and slot_from_code(0xFEFF) == EXTERNAL_SLOT
+    assert slot_from_code(0x8000) == "128-0"
+    # X2D: tray_now stays 255; the printing nozzle reports its slot in device.extruder.info[].snow
+    x2d = {"ams": {"tray_now": "255"},
+           "device": {"extruder": {"info": [{"id": 0, "snow": 0x0002}, {"id": 1, "snow": 0xFF00}]}},
+           "mapping": [2, 65535]}
+    assert active_slot(x2d) == "0-2"
+    assert job_mapping(x2d) == ["0-2", None]
+    assert active_slot({"ams": {"tray_now": "6"}}) == "1-2"
+
+
+def test_usage_uses_printer_mapping_over_color_match():
+    from app.usage import compute_usage
+
+    slots = {"0-0": {"tray_type": "PLA", "color": "FFFFFF", "spool_id": 1},
+             "0-1": {"tray_type": "PLA", "color": "FFFFFF", "spool_id": 2}}
+    fils = [{"id": 1, "type": "PLA", "color": "FFFFFF", "used_g": 5.0}]
+    items, _, _ = compute_usage(slots, fils, {}, 1.0, ["0-1"])
+    assert [(i["slot"], i["grams"]) for i in items] == [("0-1", 5.0)]

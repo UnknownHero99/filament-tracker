@@ -103,15 +103,55 @@ def extract_slots(state: dict) -> list[dict]:
     return slots
 
 
-def active_slot(state: dict) -> str | None:
-    now = _int((state.get("ams") or {}).get("tray_now"))
-    if now is None or now == 255:
+def slot_from_code(code) -> str | None:
+    """AMS slot key from a slot code as the printer reports it.
+
+    Older printers use a global tray index (AMS * 4 + tray; 254 = external, 255 = none; 128+ = AMS HT).
+    Multi-nozzle printers (H2D, X2D) use AMS id << 8 | tray (0xFF.. = none, 0xFE.. = external).
+    """
+    v = _int(code)
+    if v is None or v < 0 or v in (255, 65535):
         return None
-    if now == 254:
+    if v >= 256:
+        ams, tray = v >> 8, v & 0xFF
+        if ams == 255:
+            return None
+        if ams == 254:
+            return EXTERNAL_SLOT
+        return f"{ams}-{0 if ams >= 128 else tray}"
+    if v == 254:
         return EXTERNAL_SLOT
-    if now >= 128:
-        return None  # newer multi-nozzle encodings; not supported
-    return f"{now // 4}-{now % 4}"
+    if v >= 128:
+        return f"{v}-0"  # AMS HT: one slot per unit
+    return f"{v // 4}-{v % 4}"
+
+
+def nozzle_slots(state: dict) -> list[str]:
+    """Slots loaded into the nozzles of a multi-nozzle printer (device.extruder.info[].snow)."""
+    infos = ((state.get("device") or {}).get("extruder") or {}).get("info") or []
+    out = []
+    for e in infos:
+        key = slot_from_code(e.get("snow"))
+        if key:
+            out.append(key)
+    return out
+
+
+def active_slot(state: dict) -> str | None:
+    key = slot_from_code((state.get("ams") or {}).get("tray_now"))
+    if key:
+        return key
+    # Multi-nozzle printers keep tray_now at 255; use the nozzle's slot if only one is loaded.
+    loaded = nozzle_slots(state)
+    return loaded[0] if len(loaded) == 1 else None
+
+
+def job_mapping(state: dict) -> list[str | None] | None:
+    """The print's filament -> AMS slot map (filament 1 is the first entry), if the printer reports it."""
+    m = state.get("mapping")
+    if not isinstance(m, list) or not m:
+        return None
+    return [slot_from_code(v) for v in m]
 
 
 def slot_signature(slot: dict) -> str:

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)">
+  <title>Filament Tracker</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="/static/icon.svg" alt="" width="26" height="26">
+      <span>Filament Tracker</span>
+    </div>
+    <div class="top-actions">
+      <span id="conn" class="pill" hidden></span>
+      <a id="spoolman-link" class="btn ghost small" target="_blank" rel="noopener">Spoolman ↗</a>
+      <button id="server-btn" class="btn ghost small" hidden title="Change server">⚙</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="ams" aria-selected="true">AMS</button>
+    <button role="tab" data-tab="spools">Spools</button>
+    <button role="tab" data-tab="tags">Tags</button>
+    <button role="tab" data-tab="history">History</button>
+  </nav>
+
+  <main>
+    <section id="tab-ams" class="tab"></section>
+
+    <section id="tab-spools" class="tab" hidden>
+      <div class="toolbar">
+        <input id="spool-search" type="search" placeholder="Search spools…" autocomplete="off">
+      </div>
+      <div id="spool-list" class="list"></div>
+    </section>
+
+    <section id="tab-tags" class="tab" hidden>
+      <div id="app-banner"></div>
+      <div class="toolbar">
+        <button id="scan-btn" class="btn" hidden>Scan tag</button>
+        <label class="btn secondary">Upload dumps<input id="upload" type="file" multiple hidden
+          accept=".bin,.json,.eml,.mct,.nfc,.mfd,.dump"></label>
+      </div>
+      <div class="toolbar">
+        <input id="dump-search" type="search" placeholder="Search dumps (material, color, UID)…" autocomplete="off">
+      </div>
+      <div id="material-chips" class="chips"></div>
+      <div id="dump-list" class="list"></div>
+      <details id="dump-errors" class="muted small" hidden><summary></summary><ul></ul></details>
+    </section>
+
+    <section id="tab-history" class="tab" hidden>
+      <div id="history-list" class="list"></div>
+    </section>
+  </main>
+
+  <div id="sheet-backdrop" class="backdrop" hidden></div>
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden>
+    <div class="sheet-head">
+      <h2 id="sheet-title"></h2>
+      <button id="sheet-close" class="btn ghost small" aria-label="Close">✕</button>
+    </div>
+    <div id="sheet-body"></div>
+  </div>
+
+  <div id="nfc-overlay" class="overlay" hidden>
+    <div class="nfc-card">
+      <div class="nfc-icon" aria-hidden="true"><span></span><span></span><span></span></div>
+      <h2 id="nfc-title">Hold the tag to the phone</h2>
+      <p id="nfc-text" class="muted"></p>
+      <div class="progress"><div id="nfc-progress"></div></div>
+      <div class="row center">
+        <button id="nfc-cancel" class="btn secondary">Cancel</button>
+        <button id="nfc-done" class="btn" hidden>Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

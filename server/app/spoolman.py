@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from typing import Any
+
+import httpx
+
+from .util import density_for, norm_hex_color, uid_variants
+
+log = logging.getLogger(__name__)
+
+# Custom ("extra") fields this app adds to Spoolman.
+EXTRA_FIELDS = [
+    ("spool", "tag_uid", "Tag UID"),
+    ("spool", "tag_dump", "Tag dump"),
+    ("spool", "home_location", "Home location"),
+    ("filament", "bambu_info_idx", "Bambu filament ID"),
+]
+
+BAMBU_VENDOR = "Bambu Lab"
+
+
+def extra_value(obj: dict, key: str) -> Any:
+    raw = (obj.get("extra") or {}).get(key)
+    if raw in (None, ""):
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+class Spoolman:
+    def __init__(self, base_url: str):
+        self.base = base_url.rstrip("/") + "/api/v1"
+        self.http = httpx.Client(timeout=15)
+        self._cache: list[dict] | None = None
+        self._cache_at = 0.0
+        self._lock = threading.RLock()
+        self.ready = False
+
+    # Low level --------------------------------------------------------------
+    def _req(self, method: str, path: str, **kw) -> Any:
+        r = self.http.request(method, self.base + path, **kw)
+        r.raise_for_status()
+        if r.content:
+            return r.json()
+        return None
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._cache = None
+
+    # Setup ------------------------------------------------------------------
+    def ensure_fields(self) -> None:
+        for entity, key, name in EXTRA_FIELDS:
+            existing = {f["key"] for f in self._req("GET", f"/field/{entity}")}
+            if key not in existing:
+                log.info("Creating Spoolman extra field %s.%s", entity, key)
+                self._req("POST", f"/field/{entity}/{key}", json={"name": name, "field_type": "text"})
+        self.ready = True
+
+    def info(self) -> dict:
+        return self._req("GET", "/info")
+
+    # Spools -----------------------------------------------------------------
+    def spools(self, force: bool = False) -> list[dict]:
+        with self._lock:
+            if force or self._cache is None or time.time() - self._cache_at > 20:
+                self._cache = self._req("GET", "/spool", params={"allow_archived": "false"})
+                self._cache_at = time.time()
+            return list(self._cache)
+
+    def get_spool(self, spool_id: int) -> dict:
+        return self._req("GET", f"/spool/{spool_id}")
+
+    def patch_spool(self, spool_id: int, data: dict) -> dict:
+        res = self._req("PATCH", f"/spool/{spool_id}", json=data)
+        self.invalidate()
+        return res
+
+    def set_extra(self, spool_id: int, **values: Any) -> dict:
+        spool = self.get_spool(spool_id)
+        extra = dict(spool.get("extra") or {})
+        for k, v in values.items():
+            if v is None or v == "":
+                extra.pop(k, None)
+            else:
+                extra[k] = json.dumps(v)
+        return self.patch_spool(spool_id, {"extra": extra})
+
+    def use(self, spool_id: int, grams: float) -> dict:
+        res = self._req("PUT", f"/spool/{spool_id}/use", json={"use_weight": round(grams, 2)})
+        self.invalidate()
+        return res
+
+    def spools_by_uid(self, uid: str | None) -> list[dict]:
+        variants = uid_variants(uid)
+        if not variants:
+            return []
+        out = []
+        for s in self.spools():
+            for v in uid_variants(extra_value(s, "tag_uid")):
+                if v in variants:
+                    out.append(s)
+                    break
+        return out
+
+    # Auto-create genuine Bambu spools --------------------------------------
+    def _vendor_id(self, name: str) -> int:
+        for v in self._req("GET", "/vendor"):
+            if (v.get("name") or "").lower() == name.lower():
+                return v["id"]
+        return self._req("POST", "/vendor", json={"name": name})["id"]
+
+    def find_or_create_bambu_filament(
+        self, material: str, name: str, color_hex: str | None, info_idx: str | None, weight: float | None
+    ) -> int:
+        vendor_id = self._vendor_id(BAMBU_VENDOR)
+        color = norm_hex_color(color_hex)
+        for f in self._req("GET", "/filament", params={"vendor.id": vendor_id}):
+            if (f.get("material") or "").upper() != material.upper():
+                continue
+            if color and (f.get("color_hex") or "").upper()[:6] != color:
+                continue
+            if f.get("name") == name or (info_idx and extra_value(f, "bambu_info_idx") == info_idx):
+                return f["id"]
+        body: dict[str, Any] = {
+            "name": name,
+            "vendor_id": vendor_id,
+            "material": material,
+            "density": density_for(material),
+            "diameter": 1.75,
+        }
+        if color:
+            body["color_hex"] = color
+        if weight:
+            body["weight"] = weight
+        if info_idx:
+            body["extra"] = {"bambu_info_idx": json.dumps(info_idx)}
+        return self._req("POST", "/filament", json=body)["id"]
+
+    def create_spool(self, filament_id: int, **fields: Any) -> dict:
+        extra = {k: json.dumps(v) for k, v in (fields.pop("extra", None) or {}).items() if v}
+        body = {"filament_id": filament_id, **{k: v for k, v in fields.items() if v is not None}}
+        if extra:
+            body["extra"] = extra
+        res = self._req("POST", "/spool", json=body)
+        self.invalidate()
+        return res
+
+
+def spool_summary(s: dict | None) -> dict | None:
+    if not s:
+        return None
+    f = s.get("filament") or {}
+    v = f.get("vendor") or {}
+    color = f.get("color_hex") or ((f.get("multi_color_hexes") or "").split(",")[0] or None)
+    return {
+        "id": s["id"],
+        "name": f.get("name"),
+        "material": f.get("material"),
+        "vendor": v.get("name"),
+        "color_hex": norm_hex_color(color),
+        "remaining_weight": s.get("remaining_weight"),
+        "initial_weight": s.get("initial_weight") or f.get("weight"),
+        "location": s.get("location"),
+        "comment": s.get("comment"),
+        "filament_id": f.get("id"),
+        "tag_uid": extra_value(s, "tag_uid"),
+        "tag_dump": extra_value(s, "tag_dump"),
+        "home_location": extra_value(s, "home_location"),
+    }

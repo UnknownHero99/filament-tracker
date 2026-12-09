@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+import json
+import os
+import threading
+from typing import Any
+
+HISTORY_LIMIT = 300
+
+
+class StateStore:
+    """Small JSON file holding slot assignments, running jobs and usage history."""
+
+    def __init__(self, data_dir: str):
+        os.makedirs(data_dir, exist_ok=True)
+        self.path = os.path.join(data_dir, "state.json")
+        self.lock = threading.RLock()
+        self.data: dict[str, Any] = {"slots": {}, "jobs": {}, "history": []}
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                self.data.update(loaded)
+            except (OSError, ValueError):
+                pass
+
+    def save(self) -> None:
+        with self.lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=1)
+            os.replace(tmp, self.path)
+
+    # Slots ------------------------------------------------------------------
+    def slots(self, serial: str) -> dict[str, dict]:
+        with self.lock:
+            return self.data["slots"].setdefault(serial, {})
+
+    # Jobs -------------------------------------------------------------------
+    def job(self, serial: str) -> dict | None:
+        with self.lock:
+            return self.data["jobs"].get(serial)
+
+    def set_job(self, serial: str, job: dict | None) -> None:
+        with self.lock:
+            if job is None:
+                self.data["jobs"].pop(serial, None)
+            else:
+                self.data["jobs"][serial] = job
+            self.save()
+
+    # History ----------------------------------------------------------------
+    def add_history(self, entry: dict) -> None:
+        with self.lock:
+            hist = self.data["history"]
+            hist.insert(0, entry)
+            del hist[HISTORY_LIMIT:]
+            self.save()
+
+    def history(self) -> list[dict]:
+        with self.lock:
+            return list(self.data["history"])

@@ -1,0 +1,29 @@
+# Copy to config.yaml and fill in your printer(s).
+#
+# Printer settings (on the printer screen):
+#   host        -> Settings > Network > IP address
+#   access_code -> Settings > Network > Access Code (LAN mode)
+#   serial      -> Settings > Device > Printer serial number
+#
+# LAN-only mode is NOT required; the printer just has to be reachable on your network.
+
+printers:
+  - name: P1S
+    host: 192.168.1.50
+    serial: 01P00A000000000
+    access_code: "12345678"
+
+# Internal URL of Spoolman (inside docker compose this is correct as-is).
+# spoolman_url: http://spoolman:8000
+
+# URL your browser/phone uses to open Spoolman. Default: same host as this UI, port 7912.
+# spoolman_public_url: http://192.168.1.10:7912
+
+# Download the print's .3mf from the printer (FTPS) after each print to get exact
+# per-filament grams. If disabled (or the download fails), usage is estimated from
+# the AMS "remaining %" of Bambu-tagged spools.
+fetch_3mf: true
+
+# When a tag that is NOT in your dump library shows up in the AMS (= a genuine Bambu
+# spool you haven't registered yet), create the spool in Spoolman automatically.
+auto_create_bambu_spools: true

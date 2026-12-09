@@ -1,0 +1,21 @@
+config.yaml
+data/
+dist/*.apk
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/.gradle-home/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# Your tag dumps (keep them out of git)
+dumps/*
+!dumps/.gitkeep

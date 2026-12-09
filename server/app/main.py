@@ -91,7 +91,7 @@ def info():
         "version": os.environ.get("APP_VERSION", "dev")[:12],
         "spoolman_ready": spoolman.ready,
         "spoolman_public_url": cfg.spoolman_public_url,
-        "printers": [{"serial": p.serial, "name": p.name} for p in cfg.printers],
+        "printers": [{"serial": p.serial, "name": p.name} for p in tracker.printers.values()],
         "apk_available": os.path.isfile(apk),
     }
 
@@ -368,6 +368,24 @@ def new_spool(body: NewSpoolBody):
     )
     log.info("New spool #%s (%s)", spool["id"], g.label if g else f"filament {filament_id}")
     return {"spool": spool_summary(spoolman.get_spool(spool["id"])), "group_id": g.id if g else None}
+
+
+@app.get("/api/printers/{serial}/report")
+def printer_report(serial: str):
+    """Everything the printer reports over MQTT (merged), plus its firmware versions."""
+    p = tracker.printers.get(serial)
+    c = tracker.clients.get(serial)
+    if not p or not c:
+        raise HTTPException(404, "unknown printer")
+    return {
+        "serial": serial,
+        "name": p.name,
+        "connected": c.connected,
+        "error": c.last_error,
+        "last_update": c.last_update,
+        "report": c.snapshot(),
+        "versions": list(getattr(c, "versions", []) or []),
+    }
 
 
 class SyncBody(BaseModel):

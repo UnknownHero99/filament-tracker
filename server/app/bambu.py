@@ -172,6 +172,8 @@ class PrinterClient:
         self._lock = threading.Lock()
         self._client: mqtt.Client | None = None
         self._last_pushall = 0.0
+        self.versions: list[dict] = []  # firmware modules (get_version)
+        self._last_version = 0.0
 
     @property
     def serial(self) -> str:
@@ -212,11 +214,19 @@ class PrinterClient:
             payload = {"pushing": {"sequence_id": str(int(time.time())), "command": "pushall"}}
             self._client.publish(f"device/{self.serial}/request", json.dumps(payload))
 
+    def request_versions(self) -> None:
+        if self._client and self.connected:
+            self._last_version = time.time()
+            payload = {"info": {"sequence_id": str(int(time.time())), "command": "get_version"}}
+            self._client.publish(f"device/{self.serial}/request", json.dumps(payload))
+
     def _pushall_loop(self) -> None:
         while True:
             time.sleep(30)
             if self.connected and time.time() - self._last_pushall > PUSHALL_INTERVAL:
                 self.request_pushall()
+            if self.connected and time.time() - self._last_version > 6 * 3600:
+                self.request_versions()
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code.is_failure:
@@ -228,6 +238,7 @@ class PrinterClient:
         self.last_error = None
         client.subscribe(f"device/{self.serial}/report")
         self.request_pushall()
+        self.request_versions()
 
     def _on_connect_fail(self, client, userdata):
         self.connected = False
@@ -245,6 +256,10 @@ class PrinterClient:
             data = json.loads(msg.payload)
         except ValueError:
             return
+        info = data.get("info")
+        if isinstance(info, dict) and info.get("command") == "get_version" and isinstance(info.get("module"), list):
+            with self._lock:
+                self.versions = info["module"]
         report = data.get("print")
         if not isinstance(report, dict):
             return

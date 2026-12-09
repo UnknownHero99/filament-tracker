@@ -71,6 +71,18 @@ Shows each slot with the spool assigned to it. When a spool goes into the AMS:
 A loaded spool gets the location `"<printer> A1"` etc. in Spoolman. When it's taken out, it goes back
 to its previous location, which is remembered in the *Home location* field.
 
+### Printer tab
+Everything the printer reports over MQTT, refreshed every 3 seconds:
+- **Print job:** stage, layers, remaining time and ETA, speed level, plate, which AMS slot each filament comes from, error and HMS codes.
+- **Temperatures:** each nozzle, bed and chamber.
+- **Fans and nozzles:** fan speeds; nozzle type, diameter, wear and loaded slot.
+- **AMS units:** humidity, temperature and dryer state, plus each slot's material, remaining % and print/drying temperatures.
+- **Camera and AI detection** settings and storage.
+- **System:** Wi-Fi, IP address, lights, SD card and updates.
+- **Firmware** versions of every module.
+
+**All data** at the bottom is a searchable tree of every raw field, including ones the cards don't decode.
+
 ### Usage tracking
 When a print finishes (or fails or is cancelled), the tracker downloads the `.3mf` from the printer over
 FTPS and reads the exact grams per filament from `slice_info.config`. It matches each filament to the

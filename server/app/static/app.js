@@ -118,6 +118,7 @@ function showTab(tab) {
   if (tab === "spools") loadSpools();
   if (tab === "tags") loadDumps();
   if (tab === "history") loadHistory();
+  if (tab === "printer") loadPrinterView();
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,6 +1284,326 @@ async function openManualUsage(id) {
 }
 
 // ---------------------------------------------------------------------------
+// Printer view: everything the printer reports over MQTT
+// ---------------------------------------------------------------------------
+const SPEED_LEVELS = { 1: "Silent", 2: "Standard", 3: "Sport", 4: "Ludicrous" };
+const STAGES = {
+  0: "Printing", 1: "Auto bed leveling", 2: "Heatbed preheating", 3: "Vibration compensation", 4: "Changing filament",
+  5: "M400 pause", 6: "Paused: filament ran out", 7: "Heating nozzle", 8: "Calibrating extrusion", 9: "Scanning bed surface",
+  10: "Inspecting first layer", 11: "Identifying build plate", 12: "Calibrating micro lidar", 13: "Homing toolhead",
+  14: "Cleaning nozzle tip", 15: "Checking extruder temperature", 16: "Paused by user", 17: "Paused: front cover fell",
+  18: "Calibrating micro lidar", 19: "Calibrating extrusion flow", 20: "Paused: nozzle temperature error",
+  21: "Paused: bed temperature error", 22: "Unloading filament", 23: "Paused: skipped step", 24: "Loading filament",
+  25: "Calibrating motor noise", 26: "Paused: AMS lost", 27: "Paused: heatbreak fan too slow",
+  28: "Paused: chamber temperature error", 29: "Cooling chamber", 30: "Paused by G-code", 31: "Motor noise showoff",
+  32: "Paused: nozzle clumping", 33: "Paused: cutter error", 34: "Paused: first layer error", 35: "Paused: nozzle clog",
+};
+const printerView = { data: null, open: new Set(["root"]), query: "", busy: false };
+
+const num = (v) => (v === null || v === undefined || v === "" || isNaN(Number(v)) ? null : Number(v));
+/** Multi-nozzle printers pack target << 16 | current into one number. */
+function packedTemp(v) {
+  const n = num(v);
+  if (n === null) return null;
+  return n > 0xffff ? { cur: n & 0xffff, tar: n >>> 16 } : { cur: n, tar: null };
+}
+const deg = (v) => (v === null || v === undefined ? "–" : `${Math.round(v * 10) / 10} °C`);
+const fanPct = (v) => (num(v) === null ? null : Math.round((num(v) / 15) * 100));
+const hex4 = (n) => (n >>> 0).toString(16).toUpperCase().padStart(8, "0").replace(/^(.{4})/, "$1_");
+function hmsCode(h) {
+  const a = (num(h.attr) || 0) >>> 0, c = (num(h.code) || 0) >>> 0;
+  const p = (x) => x.toString(16).toUpperCase().padStart(4, "0");
+  return `HMS_${p(a >>> 16)}_${p(a & 0xffff)}_${p(c >>> 16)}_${p(c & 0xffff)}`;
+}
+function slotLabelFor(code) {
+  const v = num(code);
+  if (v === null || v < 0 || v === 255 || v === 65535) return null;
+  let ams, tray;
+  if (v >= 256) {
+    ams = v >> 8;
+    tray = v & 0xff;
+    if (ams === 255) return null;
+    if (ams === 254) return "External";
+  } else {
+    if (v === 254) return "External";
+    if (v >= 128) return `HT${v - 127}`;
+    ams = Math.floor(v / 4);
+    tray = v % 4;
+  }
+  return ams >= 128 ? `HT${ams - 127}` : `${String.fromCharCode(65 + ams)}${tray + 1}`;
+}
+function ipFromInt(n) {
+  const v = num(n);
+  if (!v) return null;
+  return [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255].join(".");
+}
+function minutes(m) {
+  const v = num(m);
+  if (v === null) return "–";
+  const h = Math.floor(v / 60);
+  return h ? `${h} h ${v % 60} min` : `${v} min`;
+}
+const yesNo = (v) => (v === true || v === "enable" || v === "on" ? "on" : v === false || v === "disable" || v === "off" ? "off" : String(v ?? "–"));
+const kvRows = (rows) =>
+  `<dl class="kv">${rows.filter((r) => r && r[1] !== null && r[1] !== undefined && r[1] !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
+const pcard = (title, body, extra = "") => (body ? `<div class="card pcard ${extra}"><h3>${esc(title)}</h3>${body}</div>` : "");
+
+async function loadPrinterView() {
+  if (printerView.busy) return;
+  printerView.busy = true;
+  try {
+    if (!state.info || !state.info.printers) state.info = await api("/api/info");
+    const printers = state.info.printers || [];
+    if (!printers.length) {
+      $("#printer-view").innerHTML = `<div class="card empty-state"><h3>No printer configured</h3></div>`;
+      return;
+    }
+    const data = await Promise.all(printers.map((p) => api(`/api/printers/${encodeURIComponent(p.serial)}/report`)));
+    printerView.data = data;
+    renderPrinterView();
+  } catch (e) {
+    $("#printer-view").innerHTML = `<div class="notice danger">${esc(e.message)}</div>`;
+  } finally {
+    printerView.busy = false;
+  }
+}
+
+function renderPrinterView() {
+  const view = $("#printer-view");
+  if (!view || !printerView.data) return;
+  // Keep the raw-data search box and tree state across refreshes.
+  if (!$("#pv-cards")) {
+    view.innerHTML = `<div id="pv-cards"></div>
+      <div class="card pcard" id="pv-raw"><div class="row"><h3 class="grow">All data</h3>
+        <button class="btn ghost small" id="pv-copy">Copy JSON</button></div>
+        <input type="search" id="pv-search" placeholder="Search any field, e.g. humidity, temp, fan…" style="margin:8px 0">
+        <div id="pv-tree" class="tree mono"></div></div>`;
+    $("#pv-search").oninput = () => {
+      printerView.query = $("#pv-search").value.trim().toLowerCase();
+      renderRawTree();
+    };
+    $("#pv-copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(printerView.data, null, 2));
+        toast("Copied");
+      } catch (e) {
+        toast("Couldn't copy", true);
+      }
+    };
+    $("#pv-cards").addEventListener("toggle", (e) => {
+      const d = e.target;
+      if (d.dataset && d.dataset.path) d.open ? printerView.open.add(d.dataset.path) : printerView.open.delete(d.dataset.path);
+    }, true);
+    $("#pv-tree").addEventListener("toggle", (e) => {
+      const d = e.target;
+      if (d.dataset && d.dataset.path) d.open ? printerView.open.add(d.dataset.path) : printerView.open.delete(d.dataset.path);
+    }, true);
+  }
+  $("#pv-cards").innerHTML = printerView.data.map(printerCards).join("");
+  renderRawTree();
+}
+
+function printerCards(d) {
+  const r = d.report || {};
+  const dev = r.device || {};
+  const versions = d.versions || [];
+  const ota = versions.find((m) => m.name === "ota") || {};
+  const model = ota.product_name || "";
+  const ams = r.ams || {};
+  const units = ams.ams || [];
+  const trays = {};
+  units.forEach((u) => (u.tray || []).forEach((t) => {
+    const a = num(u.id), id = num(t.id);
+    trays[a >= 128 ? `HT${a - 127}` : `${String.fromCharCode(65 + a)}${id + 1}`] = t;
+  }));
+  const traySwatch = (label) => {
+    const t = trays[label];
+    return t ? swatch((t.tray_color || "").slice(0, 6)) : "";
+  };
+  const gs = (r.gcode_state || "").toUpperCase();
+  const pillCls = { RUNNING: "accent", PREPARE: "accent", PAUSE: "warn", FAILED: "danger", FINISH: "ok" }[gs] || "";
+  const updated = d.last_update ? `updated ${Math.max(0, Math.round(Date.now() / 1000 - d.last_update))} s ago` : "no data yet";
+
+  // Overview
+  const head = `<div class="card pcard"><div class="row"><div class="grow"><h2 style="margin:0">${esc(d.name)}</h2>
+      <div class="muted small">${esc([model, d.serial, ota.sw_ver ? "firmware " + ota.sw_ver : ""].filter(Boolean).join(" · "))}</div></div>
+      <span class="pill ${pillCls}">${esc((r.gcode_state || (d.connected ? "connected" : "offline")).toLowerCase())}</span></div>
+      <div class="muted small" style="margin-top:6px">${d.connected ? "Connected" : "Not connected"} · ${updated}${d.error ? " · " + esc(d.error) : ""}</div></div>`;
+
+  // Job
+  const pct = num(r.mc_percent);
+  const stage = num(r.stg_cur);
+  const stageName = stage !== null && stage >= 0 && stage !== 255 ? STAGES[stage] || `Stage ${stage}` : null;
+  const mapping = (r.mapping || []).map((c, i) => {
+    const l = slotLabelFor(c);
+    return l ? `${traySwatch(l)} Filament ${i + 1} → ${esc(l)}` : null;
+  }).filter(Boolean);
+  const errs = [];
+  if (num(r.print_error)) errs.push(`Print error ${hex4(num(r.print_error))}`);
+  if (r.mc_print_error_code && r.mc_print_error_code !== "0") errs.push(`Error code ${esc(r.mc_print_error_code)}`);
+  (r.hms || []).forEach((h) => errs.push(hmsCode(h)));
+  const remaining = num(r.mc_remaining_time);
+  const eta = remaining && ["RUNNING", "PREPARE", "PAUSE"].includes(gs)
+    ? new Date(Date.now() + remaining * 60000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : null;
+  const planned = (r.stg || []).map((x) => STAGES[x] || `Stage ${x}`);
+  const job = r.subtask_name || gs ? pcard("Print job",
+    `${r.subtask_name ? `<div class="row"><strong class="grow">${esc(r.subtask_name)}</strong><span class="muted small">${pct ?? 0}%</span></div>
+      <div class="bar" style="margin:6px 0 10px"><div style="width:${pct || 0}%"></div></div>` : ""}
+     ${kvRows([
+       ["Stage", stageName ? esc(stageName) : null],
+       ["Layer", num(r.total_layer_num) ? `${r.layer_num ?? 0} / ${r.total_layer_num}` : null],
+       ["Remaining", remaining ? esc(minutes(remaining)) + (eta ? ` · done ≈ ${eta}` : "") : null],
+       ["Speed", num(r.spd_lvl) ? `${esc(SPEED_LEVELS[r.spd_lvl] || r.spd_lvl)} (${r.spd_mag ?? 100}%)` : null],
+       ["Plate", num(r.plate_idx) ? `${r.plate_idx}${num(r.plate_cnt) > 1 ? " of " + r.plate_cnt : ""}` : null],
+       ["Source", r.print_type ? esc(r.print_type) : null],
+       ["File", r.gcode_file ? esc(r.gcode_file) : null],
+       ["Filaments", mapping.length ? mapping.join("<br>") : null],
+       ["Errors", errs.length ? `<span class="danger-text">${errs.map(esc).join("<br>")}</span>` : "none"],
+     ])}
+     ${planned.length ? `<details class="small" style="margin-top:8px" data-path="planned-${esc(d.serial)}"${printerView.open.has(`planned-${d.serial}`) ? " open" : ""}><summary class="muted">Planned stages (${planned.length})</summary><ol>${planned.map((x) => `<li>${esc(x)}</li>`).join("")}</ol></details>` : ""}`) : "";
+
+  // Temperatures
+  const temps = [];
+  const ext = (dev.extruder && dev.extruder.info) || [];
+  ext.forEach((e) => {
+    const t = packedTemp(e.temp);
+    const name = ext.length > 1 ? (num(e.id) === 0 ? "Right nozzle" : "Left nozzle") : "Nozzle";
+    if (t) temps.push([name, t.cur, t.tar]);
+  });
+  if (!ext.length && num(r.nozzle_temper) !== null) temps.push(["Nozzle", num(r.nozzle_temper), num(r.nozzle_target_temper)]);
+  const bed = packedTemp(dev.bed && dev.bed.info && dev.bed.info.temp);
+  if (bed) temps.push(["Bed", bed.cur, bed.tar ?? num(r.bed_target_temper)]);
+  else if (num(r.bed_temper) !== null) temps.push(["Bed", num(r.bed_temper), num(r.bed_target_temper)]);
+  const ch = packedTemp(dev.ctc && dev.ctc.info && dev.ctc.info.temp);
+  if (ch) temps.push(["Chamber", ch.cur, ch.tar]);
+  else if (num(r.chamber_temper) !== null) temps.push(["Chamber", num(r.chamber_temper), null]);
+  const tempCard = pcard("Temperatures", `<div class="stats">${temps.map(([n, c, t]) =>
+    `<div class="stat"><div class="muted small">${esc(n)}</div><div class="stat-v">${deg(c)}</div>
+      <div class="muted small">${t ? "→ " + deg(t) : "off"}</div></div>`).join("")}</div>`);
+
+  // Fans
+  const fans = [["Part cooling", r.cooling_fan_speed], ["Aux", r.big_fan1_speed], ["Chamber", r.big_fan2_speed], ["Heatbreak", r.heatbreak_fan_speed]]
+    .map(([n, v]) => [n, fanPct(v)]).filter(([, v]) => v !== null);
+  const duct = dev.airduct ? { 0: "cooling", 1: "heating" }[dev.airduct.modeCur] ?? `mode ${dev.airduct.modeCur}` : null;
+  const fanCard = pcard("Fans", `${fans.map(([n, v]) => `<div class="row small" style="margin:4px 0"><span style="width:96px">${esc(n)}</span>
+      <div class="bar grow"><div style="width:${v}%"></div></div><span style="width:40px;text-align:right">${v}%</span></div>`).join("")}
+    ${duct ? `<div class="muted small" style="margin-top:6px">Air duct: ${esc(duct)}</div>` : ""}`);
+
+  // Nozzles
+  const noz = (dev.nozzle && dev.nozzle.info) || [];
+  const nozCard = noz.length ? pcard("Nozzles", noz.map((n) => {
+    const e = ext.find((x) => num(x.id) === num(n.id)) || {};
+    const loaded = slotLabelFor(e.snow);
+    const t = loaded ? trays[loaded] : null;
+    const name = noz.length > 1 ? (num(n.id) === 0 ? "Right" : "Left") : "Nozzle";
+    return `<div style="margin-bottom:8px"><strong>${esc(name)}</strong>${kvRows([
+      ["Type", esc(n.type || "–")],
+      ["Diameter", n.diameter ? `${n.diameter} mm` : null],
+      ["Wear", num(n.wear) !== null ? `${n.wear}` : null],
+      ["Loaded", loaded ? `${traySwatch(loaded)} ${esc(loaded)}${t ? " · " + esc(t.tray_sub_brands || t.tray_type || "") : ""}` : "nothing"],
+    ])}</div>`;
+  }).join("")) : (r.nozzle_type ? pcard("Nozzle", kvRows([["Type", esc(r.nozzle_type)], ["Diameter", `${esc(r.nozzle_diameter)} mm`]])) : "");
+
+  // AMS units
+  const amsNames = versions.filter((m) => /^n3f|^n3s|^ams/i.test(m.name || ""));
+  const amsCards = units.map((u, i) => {
+    const a = num(u.id);
+    const label = a >= 128 ? `AMS HT ${a - 127}` : `AMS ${String.fromCharCode(65 + a)}`;
+    const ver = amsNames[i];
+    const dry = num(u.dry_time);
+    const ds = u.dry_setting || {};
+    const trayRows = (u.tray || []).map((t) => {
+      const l = a >= 128 ? `HT${a - 127}` : `${String.fromCharCode(65 + a)}${num(t.id) + 1}`;
+      if (!t.tray_type) return `<li><span class="slot-label">${esc(l)}</span><span class="muted">empty</span></li>`;
+      const rem = num(t.remain);
+      const bbl = t.tray_uuid && !/^0+$/.test(t.tray_uuid);
+      return `<li>${swatch((t.tray_color || "").slice(0, 6))}<span class="slot-label">${esc(l)}</span>
+        <span class="grow">${esc(t.tray_sub_brands || t.tray_type)}<span class="muted small"> · ${esc(t.nozzle_temp_min || "?")}–${esc(t.nozzle_temp_max || "?")} °C${num(t.drying_temp) ? ` · dry ${esc(t.drying_temp)} °C ${esc(t.drying_time)} h` : ""}${bbl ? " · tag" : ""}</span></span>
+        <strong>${rem !== null && rem >= 0 ? rem + "%" : "–"}</strong></li>`;
+    }).join("");
+    return pcard(`${label}${ver && ver.product_name ? " · " + ver.product_name : ""}`,
+      `${kvRows([
+        ["Humidity", u.humidity_raw ? `${esc(u.humidity_raw)}%${u.humidity ? ` (level ${esc(u.humidity)})` : ""}` : u.humidity ? `level ${esc(u.humidity)}` : null],
+        ["Temperature", u.temp ? deg(num(u.temp)) : null],
+        ["Dryer", dry ? `drying, ${esc(minutes(dry))} left${num(ds.dry_temperature) > 0 ? ` at ${ds.dry_temperature} °C` : ""}${ds.dry_filament ? " · " + esc(ds.dry_filament) : ""}` : u.dry_setting ? "off" : null],
+        ["Firmware", ver ? esc(ver.sw_ver) : null],
+      ])}
+      <ul class="hist-items pv-trays">${trayRows}</ul>`);
+  }).join("");
+
+  // External spools
+  const vir = (r.vir_slot || []).filter((t) => t.tray_type);
+  const extCard = vir.length ? pcard("External spools", `<ul class="hist-items">${vir.map((t) =>
+    `<li>${swatch((t.tray_color || "").slice(0, 6))}<span class="grow">${esc(t.tray_sub_brands || t.tray_type)}</span>
+     <span class="muted small">${esc(t.nozzle_temp_min)}–${esc(t.nozzle_temp_max)} °C</span></li>`).join("")}</ul>`) : "";
+
+  // Camera & AI
+  const cam = r.ipcam || {};
+  const xc = r.xcam || {};
+  const kb = (free, total) => (num(total) ? `${(num(free) / 1048576).toFixed(1)} of ${(num(total) / 1048576).toFixed(1)} GB free` : null);
+  const camCard = r.ipcam || r.xcam ? pcard("Camera & AI", kvRows([
+    ["Resolution", cam.resolution ? esc(cam.resolution) : null],
+    ["Recording", cam.ipcam_record ? yesNo(cam.ipcam_record) : null],
+    ["Timelapse", cam.timelapse ? yesNo(cam.timelapse) : null],
+    ["Storage", kb(cam.tl_internal_free_kb, cam.tl_internal_total_kb)],
+    ["Spaghetti detection", xc.spaghetti_detector !== undefined ? yesNo(xc.spaghetti_detector) : null],
+    ["First layer inspection", xc.first_layer_inspector !== undefined ? yesNo(xc.first_layer_inspector) : null],
+    ["Plate marker detection", xc.buildplate_marker_detector !== undefined ? yesNo(xc.buildplate_marker_detector) : null],
+    ["Pause on problems", xc.print_halt !== undefined ? `${yesNo(xc.print_halt)}${xc.halt_print_sensitivity ? " (" + esc(xc.halt_print_sensitivity) + ")" : ""}` : null],
+    ["Skip parts", xc.allow_skip_parts !== undefined ? yesNo(xc.allow_skip_parts) : null],
+  ])) : "";
+
+  // System
+  const lights = (r.lights_report || []).map((l) => `${esc((l.node || "").replace(/_/g, " "))}: ${esc(l.mode)}`).join("<br>");
+  const up = r.upgrade_state || {};
+  const newVer = [up.ota_new_version_number, up.ams_new_version_number, up.ahb_new_version_number, up.ext_new_version_number].filter(Boolean);
+  const sysCard = pcard("System", kvRows([
+    ["Wi-Fi", r.wifi_signal ? esc(r.wifi_signal) : null],
+    ["IP address", r.net && r.net.info && r.net.info[0] ? esc(ipFromInt(r.net.info[0].ip)) : null],
+    ["Lights", lights || null],
+    ["SD card", r.sdcard === undefined ? null : r.sdcard ? "inserted" : `<span class="warn-text">none</span>`],
+    ["Build plate", dev.plate && dev.plate.cur_id ? esc(dev.plate.cur_id) : null],
+    ["Updates", newVer.length ? `<span class="warn-text">available: ${newVer.map(esc).join(", ")}</span>` : up.status ? "up to date" : null],
+  ]));
+
+  // Firmware
+  const fwCard = versions.length ? pcard("Firmware", `<table class="pv-table"><tr><th>Module</th><th>Version</th><th>Hardware</th></tr>${versions.map((m) =>
+    `<tr><td>${esc(m.product_name || m.name)}</td><td class="mono">${esc(m.sw_ver || "–")}</td><td class="mono">${esc(m.hw_ver || "")}</td></tr>`).join("")}</table>`) : "";
+
+  return `${head}<div class="pgrid">${job}${tempCard}${fanCard}${nozCard}${amsCards}${extCard}${camCard}${sysCard}${fwCard}</div>`;
+}
+
+/** Every field, as a collapsible tree; with a search query, a flat list of matching paths. */
+function renderRawTree() {
+  const tree = $("#pv-tree");
+  if (!tree || !printerView.data) return;
+  const root = printerView.data.length === 1 ? printerView.data[0] : printerView.data;
+  const q = printerView.query;
+  const fmt = (v) => (typeof v === "string" ? `"${esc(v)}"` : esc(JSON.stringify(v)));
+  if (q) {
+    const out = [];
+    const walk = (v, path) => {
+      if (out.length > 400) return;
+      if (v && typeof v === "object") Object.entries(v).forEach(([k, x]) => walk(x, path ? `${path}.${k}` : k));
+      else if (path.toLowerCase().includes(q) || String(v).toLowerCase().includes(q)) out.push(`<div><span class="tk">${esc(path)}</span> = ${fmt(v)}</div>`);
+    };
+    walk(root, "");
+    tree.innerHTML = out.join("") || `<div class="muted">Nothing matches</div>`;
+    return;
+  }
+  const node = (k, v, path) => {
+    if (v && typeof v === "object") {
+      const entries = Object.entries(v);
+      const open = printerView.open.has(path) ? " open" : "";
+      const summary = `<span class="tk">${esc(k)}</span> <span class="muted">${Array.isArray(v) ? `[${entries.length}]` : `{${entries.length}}`}</span>`;
+      return `<details data-path="${esc(path)}"${open}><summary>${summary}</summary>${entries.map(([ck, cv]) => node(ck, cv, `${path}.${ck}`)).join("")}</details>`;
+    }
+    return `<div><span class="tk">${esc(k)}</span>: ${fmt(v)}</div>`;
+  };
+  tree.innerHTML = node("report", root, "root");
+}
+
+// ---------------------------------------------------------------------------
 // Sheet
 // ---------------------------------------------------------------------------
 function openSheet(title, html) {
@@ -1389,4 +1710,7 @@ if (nfc) {
   setInterval(() => {
     if (state.tab === "ams" && document.visibilityState === "visible" && $("#sheet").hidden) loadStatus();
   }, 5000);
+  setInterval(() => {
+    if (state.tab === "printer" && document.visibilityState === "visible") loadPrinterView();
+  }, 3000);
 })();

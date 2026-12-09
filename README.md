@@ -145,25 +145,23 @@ Without the secret, CI still builds, but with a throwaway key and a warning.
 
 ## Deploying to TrueNAS (Arcane + BunkerWeb)
 
-`deploy/` has everything for a server where Arcane manages compose projects and BunkerWeb is the
-reverse proxy. The app comes from the published image; nothing is built on the server.
+`deploy/` holds an Arcane project that runs the published image, so nothing is built on the server:
 
-| File | Goes to |
-|---|---|
-| `compose.yaml` | Arcane project `/mnt/Apps/arcane/projects/filament-tracker` |
-| `config.yaml` | `/mnt/Apps/filament-tracker/config.yaml` (Spoolman over the LAN, printer to fill in) |
-| `bunkerweb-site.env` | the `filament.bajta.net` site, modelled on `spoolman.bajta.net` |
-| `install.sh` | creates the folders, copies config and the project (never overwrites config or data) |
+- `compose.yaml`: the project. Data goes to `/mnt/Apps/filament-tracker/{dumps,data}`, and Spoolman
+  is reached over the LAN.
+- `.env.example`: the printer settings, entered in the project's `.env` in Arcane.
+- `bunkerweb-site.env`: the `filament.bajta.net` site, modelled on `spoolman.bajta.net`.
 
-1. In TrueNAS create the dataset **Apps/filament-tracker**, writable by the user that owns the Arcane
-   projects.
-2. Copy `deploy/` to the server and, as that user, run `./install.sh`.
-3. Fill in the printer in `/mnt/Apps/filament-tracker/config.yaml`.
-4. In Arcane, **Deploy** the `filament-tracker` project. To update later, redeploy it; that pulls
-   `latest`.
-5. Add `filament.bajta.net` to BunkerWeb's sites and regenerate.
-6. On the phone, set the app's server (⚙) to `https://filament.bajta.net`. The phone gets app
-   updates from `https://filament.bajta.net/app.apk`.
+1. Optional: create the dataset **Apps/filament-tracker** in TrueNAS, so the data gets snapshots.
+   Docker creates the folders otherwise.
+2. In Arcane, create a project **filament-tracker**: paste `compose.yaml`, and fill the `.env` with
+   your printer's IP, serial number and access code.
+3. Deploy it. To update later, redeploy, which pulls `latest`.
+4. Add `filament.bajta.net` to BunkerWeb's sites and regenerate.
+5. On the phone, set the app's server (⚙) to `https://filament.bajta.net`.
+
+To move written-tag records from another instance, `GET /api/written` there and `POST` the result
+to `/api/written/import` on the new one.
 
 Only run one tracker per printer. Two trackers would both book every print's usage on Spoolman.
 

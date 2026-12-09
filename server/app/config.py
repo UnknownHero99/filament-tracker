@@ -46,6 +46,18 @@ def load_config() -> Config:
             )
         )
 
+    # A single printer can also come from the environment (handy for an Arcane/compose .env).
+    env = os.environ
+    if not printers and env.get("PRINTER_HOST") and env.get("PRINTER_SERIAL") and env.get("PRINTER_ACCESS_CODE"):
+        printers.append(
+            PrinterConfig(
+                name=env.get("PRINTER_NAME") or env["PRINTER_SERIAL"],
+                host=env["PRINTER_HOST"].strip(),
+                serial=env["PRINTER_SERIAL"].strip(),
+                access_code=env["PRINTER_ACCESS_CODE"].strip(),
+            )
+        )
+
     spoolman_url = (os.environ.get("SPOOLMAN_URL") or raw.get("spoolman_url") or Config.spoolman_url).rstrip("/")
     return Config(
         spoolman_url=spoolman_url,

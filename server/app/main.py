@@ -123,6 +123,22 @@ def unassign_slot(serial: str, key: str):
     return {"ok": True}
 
 
+class WrittenImport(BaseModel):
+    written: dict[str, dict]
+
+
+@app.get("/api/written")
+def written_records():
+    """Tags written by this instance (UID -> dump, time). Use with POST to move to another server."""
+    return {"written": store.written()}
+
+
+@app.post("/api/written/import")
+def import_written(body: WrittenImport):
+    records = {norm_uid(k): v for k, v in body.written.items() if norm_uid(k)}
+    return {"imported": store.import_written(records)}
+
+
 @app.get("/api/history")
 def history():
     return store.history()

@@ -225,3 +225,22 @@ def test_pairs_tray_uuid_and_pair_aware_rotation(tmp_path):
     assert is_used(lib.by_uid("30000002")[0], used)
     assert pick_next(g, used, written).uid == "20000000"
     assert g.counts(used, written)["unused"] == 1
+
+
+def test_env_printer_and_written_import(tmp_path, monkeypatch):
+    from app.config import load_config
+    from app.state import StateStore
+
+    monkeypatch.setenv("CONFIG_PATH", str(tmp_path / "missing.yaml"))
+    for k, v in {"PRINTER_NAME": "P1S", "PRINTER_HOST": "192.168.1.5", "PRINTER_SERIAL": "01P00A1", "PRINTER_ACCESS_CODE": "1234"}.items():
+        monkeypatch.setenv(k, v)
+    cfg = load_config()
+    assert [(p.name, p.host, p.serial, p.access_code) for p in cfg.printers] == [("P1S", "192.168.1.5", "01P00A1", "1234")]
+    monkeypatch.setenv("PRINTER_ACCESS_CODE", "")
+    assert load_config().printers == []  # incomplete env -> no printer
+
+    st = StateStore(str(tmp_path))
+    st.mark_written("AAAA0001", "d1", None)
+    old = st.written()["AAAA0001"]["time"]
+    n = st.import_written({"AAAA0001": {"time": old - 10, "dump_id": "stale"}, "BBBB0002": {"time": 5, "dump_id": "d2"}})
+    assert n == 1 and st.written()["AAAA0001"]["dump_id"] == "d1" and st.written()["BBBB0002"]["dump_id"] == "d2"

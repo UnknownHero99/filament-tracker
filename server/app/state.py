@@ -71,6 +71,20 @@ class StateStore:
                       "count": prev.get("count", 0) + 1}
             self.save()
 
+    def import_written(self, records: dict[str, dict]) -> int:
+        """Merge written-tag records from another instance (newest record per UID wins)."""
+        added = 0
+        with self.lock:
+            w = self.data.setdefault("written", {})
+            for uid, rec in records.items():
+                if not isinstance(rec, dict):
+                    continue
+                if uid not in w or rec.get("time", 0) > w[uid].get("time", 0):
+                    w[uid] = rec
+                    added += 1
+            self.save()
+        return added
+
     def written(self) -> dict[str, dict]:
         with self.lock:
             return dict(self.data.get("written") or {})

@@ -1,7 +1,8 @@
 # Filament Tracker: keeps Spoolman in sync with the AMS, Bambu tag library + tag writer (web UI and
 # Android app). Image built by GitHub Actions from github.com/UnknownHero99/filament-tracker; it
-# includes the Android APK (served at /app.apk). Data lives on the Apps/filament-tracker dataset.
-# Update: redeploy/pull in Arcane. Public as filament.bajta.net through BunkerWeb (bunkerweb-site.env).
+# includes the Android APK (served at /app.apk). Printer settings come from this project's .env
+# (see .env.example). Data lives in /mnt/Apps/filament-tracker. Update: redeploy/pull in Arcane.
+# Public as filament.bajta.net through BunkerWeb (bunkerweb-site.env).
 x-logging: &logging
   driver: json-file
   options: { max-size: "10m", max-file: "3" }
@@ -21,9 +22,14 @@ services:
       retries: 3
     environment:
       TZ: Europe/Ljubljana
+      SPOOLMAN_URL: http://192.168.10.10:7912          # same host, no trip through the proxy
+      SPOOLMAN_PUBLIC_URL: https://spoolman.bajta.net
+      PRINTER_NAME: ${PRINTER_NAME:-P1S}
+      PRINTER_HOST: ${PRINTER_HOST:-}
+      PRINTER_SERIAL: ${PRINTER_SERIAL:-}
+      PRINTER_ACCESS_CODE: ${PRINTER_ACCESS_CODE:-}
     ports: ["7913:8000"]
     volumes:
-      - /mnt/Apps/filament-tracker/config.yaml:/config/config.yaml:ro
       - /mnt/Apps/filament-tracker/dumps:/dumps      # dump library (git clone) + your uploads
       - /mnt/Apps/filament-tracker/data:/data        # state.json: slots, print history, written tags
     logging: *logging
